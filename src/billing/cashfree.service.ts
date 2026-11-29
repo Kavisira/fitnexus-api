@@ -10,6 +10,11 @@ export interface CreateSubscriptionParams {
   planName: string;
   amountInr: number;
   intervalType: 'MONTH' | 'YEAR';
+  // How many of intervalType between charges — 1 for plain
+  // monthly/annual, 3 for quarterly, 6 for half-yearly (Cashfree has
+  // no native QUARTER/HALF_YEAR interval type, just MONTH/YEAR + a
+  // count). Defaults to 1 when omitted.
+  intervalCount?: number;
   returnUrl: string;
 }
 
@@ -74,7 +79,7 @@ export class CashfreeService {
         // charge on this plan is the same fixed amount, never more.
         plan_max_amount: params.amountInr,
         plan_currency: 'INR',
-        plan_intervals: 1,
+        plan_intervals: params.intervalCount ?? 1,
         plan_interval_type: params.intervalType,
       },
       authorization_details: {

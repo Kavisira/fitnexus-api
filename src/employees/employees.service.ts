@@ -168,15 +168,25 @@ export class EmployeesService {
     return this.prisma.jobTitle.findMany({ where: { organizationId }, orderBy: { name: 'asc' } });
   }
 
-  /** Converts a validated SalaryComponentDto into Prisma create input,
-   * clamping percent to a sane 0-100 range (class-validator's
-   * @IsNumberString only checks it parses as a number, not its range). */
+  /** Converts a validated SalaryComponentDto into Prisma create input.
+   * mode PERCENT clamps percent to a sane 0-100 range (class-validator's
+   * @IsNumberString only checks it parses as a number, not its range);
+   * mode FLAT just requires a non-negative amount, independent of
+   * basicPay, and leaves percent at 0. */
   private toSalaryComponentData(dto: SalaryComponentDto): Prisma.SalaryComponentCreateManyEmployeeInput {
+    const mode = dto.mode ?? 'PERCENT';
+    if (mode === 'FLAT') {
+      const amount = Number(dto.amount);
+      if (Number.isNaN(amount) || amount < 0) {
+        throw new BadRequestException(`Salary component "${dto.name}" amount must be a positive number.`);
+      }
+      return { name: dto.name.trim(), type: dto.type, mode, percent: 0, amount };
+    }
     const percent = Number(dto.percent);
     if (Number.isNaN(percent) || percent < 0 || percent > 100) {
       throw new BadRequestException(`Salary component "${dto.name}" percent must be between 0 and 100.`);
     }
-    return { name: dto.name.trim(), type: dto.type, percent };
+    return { name: dto.name.trim(), type: dto.type, mode, percent };
   }
 
   /** Adds `name` to the org's job title list if it isn't there yet —

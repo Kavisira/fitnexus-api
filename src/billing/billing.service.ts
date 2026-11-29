@@ -4,14 +4,20 @@ import { randomUUID, createHmac } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CashfreeService } from './cashfree.service';
 import {
+  BILLING_CYCLE_PERIOD_DAYS,
   SELF_SERVE_TIER_ORDER,
   TIER_LIMITS,
   TIER_MONTHLY_PRICE_INR,
   TRIAL_DAYS,
   TierLimits,
   UsageCounts,
-  annualPriceInr,
+  billingCycleFromInterval,
+  billingCycleLabel,
+  cashfreeIntervalForCycle,
   minEligibleTier,
+  overageMessage,
+  priceForCycle,
+  tierOverage,
   tierSatisfiesUsage,
   toSubscriptionSummary,
 } from './billing.constants';
@@ -83,6 +89,11 @@ export class BillingService {
     return SELF_SERVE_TIER_ORDER.map((tier) => ({
       tier,
       eligible: tierSatisfiesUsage(tier, usage),
+      // By-category breakdown of how far over this tier's limits the
+      // org's current usage is — drives the "remove 1 branch and 3
+      // members to downgrade to Growth" message on the frontend,
+      // instead of just a pass/fail boolean.
+      overage: tierOverage(tier, usage),
     }));
   }
 
@@ -106,7 +117,8 @@ export class BillingService {
     const usage = await this.usageCounts(org.id);
     if (!tierSatisfiesUsage(tier, usage)) {
       throw new ForbiddenException(
-        `${tier} doesn't cover what your organization already has. The smallest plan that fits is ${minEligibleTier(usage) ?? 'Enterprise (contact us)'}.`,
+        overageMessage(tier, tierOverage(tier, usage)) ??
+          `${tier} doesn't cover what your organization already has. The smallest plan that fits is ${minEligibleTier(usage) ?? 'Enterprise (contact us)'}.`,
       );
     }
     return this.prisma.organization.update({
@@ -160,12 +172,17 @@ export class BillingService {
     return org;
   }
 
-  /** Starts (or upgrades) a paid subscription via Cashfree. Strictly
-   * upgrade-only — an org already on a self-serve tier can only move to
-   * a HIGHER one; there is no downgrade path at all. ENTERPRISE is
-   * never a valid target here — that tier is only ever arranged
-   * manually. Returns the Cashfree-hosted authorization URL the
-   * frontend redirects the user to; the actual tier/status flip
+  /** Starts (or upgrades/downgrades) a paid subscription via Cashfree.
+   * A downgrade (moving to a LOWER self-serve tier than the org's
+   * current one) is only allowed once the target tier's limits
+   * actually cover the org's current usage — enforced a few lines
+   * below by the same tierSatisfiesUsage check an upgrade already went
+   * through. There's no proration/refund for the remainder of the
+   * current paid period: a downgrade starts a brand-new Cashfree
+   * mandate today at the lower price, same mechanism as an upgrade.
+   * ENTERPRISE is never a valid target here — that tier is only ever
+   * arranged manually. Returns the Cashfree-hosted authorization URL
+   * the frontend redirects the user to; the actual tier/status flip
    * happens in handleWebhook once Cashfree confirms the mandate + first
    * charge, not here. */
   async checkout(user: AuthenticatedUser, tier: SubscriptionTier, billingCycle: BillingCycle, returnOrigin?: string) {
@@ -181,27 +198,14 @@ export class BillingService {
       throw new BadRequestException('Organization not found.');
     }
 
-    // Converting a trial to a paid plan isn't an "upgrade" in the
-    // strict sense — the org is paying for whatever tier its trial is
-    // already scoped to (or one it switched up to via
-    // selectTrialPlan), so the same-tier case has to be allowed here.
-    // Once an org is actually PAYING, though, self-serve stays
-    // upgrade-only, same as before.
-    if (org.subscriptionTier && org.subscriptionStatus !== 'TRIALING') {
-      const currentIdx = SELF_SERVE_TIER_ORDER.indexOf(org.subscriptionTier);
-      const targetIdx = SELF_SERVE_TIER_ORDER.indexOf(tier);
-      if (targetIdx <= currentIdx) {
-        throw new ForbiddenException('Only upgrading to a higher tier is supported — downgrades are not available.');
-      }
-    }
-
     // Whatever tier is being paid for, it has to actually cover what
     // the org already has — otherwise checkout would succeed into an
     // immediately-over-the-cap state. Mirrors selectTrialPlan's check.
     const usage = await this.usageCounts(org.id);
     if (!tierSatisfiesUsage(tier, usage)) {
       throw new ForbiddenException(
-        `${tier} doesn't cover what your organization already has. The smallest plan that fits is ${minEligibleTier(usage) ?? 'Enterprise (contact us)'}.`,
+        overageMessage(tier, tierOverage(tier, usage)) ??
+          `${tier} doesn't cover what your organization already has. The smallest plan that fits is ${minEligibleTier(usage) ?? 'Enterprise (contact us)'}.`,
       );
     }
 
@@ -209,8 +213,8 @@ export class BillingService {
     if (monthly === null) {
       throw new BadRequestException('This tier has no self-serve price.');
     }
-    const amountInr = billingCycle === 'ANNUAL' ? (annualPriceInr(tier) as number) : monthly;
-    const intervalType = billingCycle === 'ANNUAL' ? 'YEAR' : 'MONTH';
+    const amountInr = priceForCycle(tier, billingCycle) as number;
+    const { intervalType, intervalCount } = cashfreeIntervalForCycle(billingCycle);
 
     const owner = org.users[0];
     const subscriptionId = `fitnexus_${org.id.slice(0, 8)}_${randomUUID().slice(0, 8)}`;
@@ -236,6 +240,7 @@ export class BillingService {
         planName: `FitNexus ${tier}`,
         amountInr,
         intervalType,
+        intervalCount,
         returnUrl: this.buildReturnUrl(frontendOrigin),
       });
     } catch (err) {
@@ -280,7 +285,7 @@ export class BillingService {
       tier,
       billingCycle,
       amountInr,
-      description: `Checkout started for ${tier} (${billingCycle === 'ANNUAL' ? 'annual' : 'monthly'}).`,
+      description: `Checkout started for ${tier} (${billingCycleLabel(billingCycle)}).`,
     });
 
     return { subscriptionSessionId: result.subscriptionSessionId, cfSubscriptionId: result.cfSubscriptionId };
@@ -375,11 +380,12 @@ export class BillingService {
           where: { organizationId: org.id, eventType: 'CHECKOUT_STARTED' },
           orderBy: { createdAt: 'desc' },
         });
-        const intervalType = lastCheckout?.billingCycle === 'ANNUAL' ? 'YEAR' : 'MONTH';
+        const { intervalType, intervalCount } = cashfreeIntervalForCycle(lastCheckout?.billingCycle ?? 'MONTHLY');
         await this.applyActivation(
           org.id,
           undefined,
           intervalType,
+          intervalCount,
           SubscriptionEventSource.CHECKOUT,
           'RETURN_SUCCESS',
           params.raw,
@@ -468,8 +474,9 @@ export class BillingService {
       const status: string | undefined = data?.subscription_details?.subscription_status;
       const planName = data?.plan_details?.plan_name;
       const intervalType = data?.plan_details?.plan_interval_type;
+      const intervalCount = data?.plan_details?.plan_intervals;
       if (status === 'ACTIVE') {
-        await this.applyActivation(org.id, planName, intervalType, SubscriptionEventSource.WEBHOOK, eventType, payload);
+        await this.applyActivation(org.id, planName, intervalType, intervalCount, SubscriptionEventSource.WEBHOOK, eventType, payload);
       } else if (status === 'CANCELLED' || status === 'COMPLETED' || status === 'EXPIRED') {
         await this.applyCancellation(org.id, eventType, SubscriptionEventSource.WEBHOOK, payload);
       } else if (status === 'ON_HOLD') {
@@ -528,6 +535,7 @@ export class BillingService {
         organizationId,
         remote?.plan_details?.plan_name,
         remote?.plan_details?.plan_interval_type,
+        remote?.plan_details?.plan_intervals,
         SubscriptionEventSource.SYNC,
         `SYNC_${status}`,
         remote,
@@ -586,6 +594,7 @@ export class BillingService {
     organizationId: string,
     planName: string | undefined,
     intervalType: string | undefined,
+    intervalCount: number | undefined,
     source: SubscriptionEventSource,
     eventType: string,
     rawPayload?: unknown,
@@ -601,9 +610,9 @@ export class BillingService {
       select: { subscriptionStatus: true, subscriptionTier: true, currentPeriodEnd: true },
     });
 
-    const periodDays = intervalType === 'YEAR' ? 365 : 30;
     const tier = knownTier ?? this.tierFromPlanName(planName) ?? prior?.subscriptionTier ?? null;
-    const billingCycle: BillingCycle = intervalType === 'YEAR' ? 'ANNUAL' : 'MONTHLY';
+    const billingCycle: BillingCycle = billingCycleFromInterval(intervalType, intervalCount);
+    const periodDays = BILLING_CYCLE_PERIOD_DAYS[billingCycle];
     const currentPeriodEnd = new Date(Date.now() + periodDays * 24 * 60 * 60 * 1000);
 
     await this.prisma.organization.update({
@@ -626,7 +635,7 @@ export class BillingService {
       Math.abs((prior.currentPeriodEnd?.getTime() ?? 0) - currentPeriodEnd.getTime()) > 60_000;
 
     if (isTransition) {
-      const amountInr = tier ? (billingCycle === 'ANNUAL' ? annualPriceInr(tier) : TIER_MONTHLY_PRICE_INR[tier]) : null;
+      const amountInr = tier ? priceForCycle(tier, billingCycle) : null;
       await this.recordEvent(organizationId, {
         eventType,
         outcome: SubscriptionEventOutcome.SUCCESS,
@@ -634,7 +643,7 @@ export class BillingService {
         tier,
         billingCycle,
         amountInr,
-        description: `Payment successful — now on ${tier ?? 'an upgraded plan'} (${billingCycle === 'ANNUAL' ? 'annual' : 'monthly'}), valid until ${currentPeriodEnd.toDateString()}.`,
+        description: `Payment successful — now on ${tier ?? 'an upgraded plan'} (${billingCycleLabel(billingCycle)}), valid until ${currentPeriodEnd.toDateString()}.`,
         rawPayload,
       });
     }
@@ -653,7 +662,7 @@ export class BillingService {
       select: { subscriptionTier: true, billingCycle: true },
     });
 
-    const periodDays = prior?.billingCycle === 'ANNUAL' ? 365 : 30;
+    const periodDays = BILLING_CYCLE_PERIOD_DAYS[prior?.billingCycle ?? 'MONTHLY'];
     const currentPeriodEnd = new Date(Date.now() + periodDays * 24 * 60 * 60 * 1000);
     await this.prisma.organization.update({
       where: { id: organizationId },
@@ -662,9 +671,7 @@ export class BillingService {
 
     const data = (rawPayload as any)?.data;
     const amountInr = data?.payment_amount ?? (prior?.subscriptionTier
-      ? prior.billingCycle === 'ANNUAL'
-        ? annualPriceInr(prior.subscriptionTier)
-        : TIER_MONTHLY_PRICE_INR[prior.subscriptionTier]
+      ? priceForCycle(prior.subscriptionTier, prior.billingCycle ?? 'MONTHLY')
       : null);
 
     await this.recordEvent(organizationId, {

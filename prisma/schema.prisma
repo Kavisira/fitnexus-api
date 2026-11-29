@@ -128,6 +128,8 @@ enum SubscriptionStatus {
 
 enum BillingCycle {
   MONTHLY
+  QUARTERLY
+  HALF_YEARLY
   ANNUAL
 }
 
@@ -457,6 +459,14 @@ model MembershipPlan {
   price    Decimal      @db.Decimal(10, 2)
   duration PlanDuration
 
+  // Both optional — null startDate means available immediately, null
+  // endDate means it never expires (unchanged from the original
+  // behavior). When set, a plan outside [startDate, endDate] can't be
+  // newly assigned to a member (see MembersService), but members already
+  // on it are never retroactively affected.
+  startDate DateTime?
+  endDate   DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -493,6 +503,12 @@ model Offer {
   extraMonths Int?
 
   isActive Boolean @default(true)
+
+  // Same optional start/end-date convention as MembershipPlan — see
+  // its comment. Independent of isActive: isActive is a manual on/off
+  // switch, these are a scheduled window.
+  startDate DateTime?
+  endDate   DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -932,15 +948,27 @@ model SalaryComponent {
   employeeId String
   employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
-  name    String
-  type    SalaryComponentType
-  percent Decimal             @db.Decimal(5, 2)
+  name   String
+  type   SalaryComponentType
+  mode   SalaryComponentMode @default(PERCENT)
+  // Meaningful only when mode = PERCENT (percentage of the employee's
+  // basicPay). Kept populated (as 0) when mode = FLAT so existing
+  // non-null constraints/queries don't need to change.
+  percent Decimal            @db.Decimal(5, 2)
+  // Meaningful only when mode = FLAT (a fixed rupee amount, independent
+  // of basicPay). Null when mode = PERCENT.
+  amount  Decimal?           @db.Decimal(10, 2)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([employeeId])
   @@map("salary_components")
+}
+
+enum SalaryComponentMode {
+  PERCENT
+  FLAT
 }
 
 // One employee's payroll result for one calendar month — generated on

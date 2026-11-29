@@ -1,4 +1,4 @@
-import { IsIn, IsNumber, IsString, Min, MaxLength, MinLength } from 'class-validator';
+import { IsIn, IsNumber, IsOptional, IsString, Min, MaxLength, MinLength } from 'class-validator';
 
 const PLAN_DURATIONS = ['MONTHLY', 'QUARTERLY', 'ANNUAL', 'CLASS_PACK', 'DROP_IN'] as const;
 
@@ -22,4 +22,13 @@ export class CreatePlanDto {
 
   @IsIn(PLAN_DURATIONS)
   duration!: (typeof PLAN_DURATIONS)[number];
+
+  // ISO date strings (or null to clear, on update). Null/omitted
+  // startDate = available immediately; null/omitted endDate = never
+  // expires.
+  @IsOptional()
+  startDate?: string | null;
+
+  @IsOptional()
+  endDate?: string | null;
 }

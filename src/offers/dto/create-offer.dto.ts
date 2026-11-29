@@ -33,4 +33,12 @@ export class CreateOfferDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  // Same optional start/end-date window as MembershipPlan — independent
+  // of isActive (a manual on/off switch).
+  @IsOptional()
+  startDate?: string | null;
+
+  @IsOptional()
+  endDate?: string | null;
 }

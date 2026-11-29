@@ -277,6 +277,24 @@ export class MembersService {
     return offer;
   }
 
+  /** A plan/offer with a startDate in the future isn't available yet; one
+   * with an endDate in the past has expired. Either blocks NEW assignment
+   * only — called at creation, and at edit only when the planId/offerId
+   * is actually changing (see update()) — a member who already has an
+   * expired plan/offer keeps it untouched otherwise. */
+  private assertWithinDateWindow(
+    item: { startDate: Date | null; endDate: Date | null },
+    label: string,
+  ): void {
+    const now = new Date();
+    if (item.startDate && item.startDate > now) {
+      throw new BadRequestException(`This ${label} hasn't started yet.`);
+    }
+    if (item.endDate && item.endDate < now) {
+      throw new BadRequestException(`This ${label} has expired.`);
+    }
+  }
+
   /** Trainer must belong to the member's own branch — same reasoning as
    * the plan check above. */
   private async assertTrainerInBranch(organizationId: string, branchId: string, employeeId: string) {
@@ -374,7 +392,9 @@ export class MembersService {
     }
 
     const plan = await this.assertPlanInBranch(organizationId, dto.branchId, dto.planId);
+    this.assertWithinDateWindow(plan, 'plan');
     const offer = dto.offerId ? await this.assertOfferInOrg(organizationId, dto.offerId) : null;
+    if (offer) this.assertWithinDateWindow(offer, 'offer');
     if (dto.assignedTrainerEmployeeId) {
       await this.assertTrainerInBranch(organizationId, dto.branchId, dto.assignedTrainerEmployeeId);
     }
@@ -685,10 +705,16 @@ export class MembersService {
         throw new BadRequestException('A member must have a plan.');
       }
       plan = await this.assertPlanInBranch(organizationId, targetBranchId, planId);
+      // Only block on an expired/not-yet-started plan when the member is
+      // actually being newly put on it — an existing member whose plan
+      // has since expired keeps it untouched (e.g. just editing a
+      // different field, or changing branch, re-reads the same plan).
+      if (planChanged) this.assertWithinDateWindow(plan, 'plan');
     }
 
     const offerId = dto.offerId !== undefined ? dto.offerId : member.offerId;
     const offer = needsRecalc && offerId ? await this.assertOfferInOrg(organizationId, offerId) : null;
+    if (offer && offerChanged) this.assertWithinDateWindow(offer, 'offer');
 
     if (dto.assignedTrainerEmployeeId) {
       await this.assertTrainerInBranch(organizationId, targetBranchId, dto.assignedTrainerEmployeeId);

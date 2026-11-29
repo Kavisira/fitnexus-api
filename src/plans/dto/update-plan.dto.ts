@@ -24,4 +24,10 @@ export class UpdatePlanDto {
   @IsOptional()
   @IsIn(PLAN_DURATIONS)
   duration?: (typeof PLAN_DURATIONS)[number];
+
+  @IsOptional()
+  startDate?: string | null;
+
+  @IsOptional()
+  endDate?: string | null;
 }
