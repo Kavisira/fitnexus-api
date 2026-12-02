@@ -1,0 +1,3 @@
+-- AlterEnum
+ALTER TYPE "BillingCycle" ADD VALUE 'QUARTERLY';
+ALTER TYPE "BillingCycle" ADD VALUE 'HALF_YEARLY';

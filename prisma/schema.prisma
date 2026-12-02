@@ -51,6 +51,8 @@ enum Screen {
   // regardless of this permission (see LeaveController) — same
   // pattern as DASHBOARD being universally readable.
   LEAVES
+  FORMS
+  FITNESS
 }
 
 enum LeaveType {
@@ -91,6 +93,69 @@ enum OrganizationStatus {
   NOT_ACTIVE
 }
 
+// The SaaS subscription tier itself — governs branch/member caps and
+// which features (biometric attendance today) are unlocked. ENTERPRISE
+// has no self-serve price; an org only lands on it via a manual,
+// off-platform arrangement (see BillingService) — there is no listed
+// price or checkout flow for it. ALL_SCREENS/STAFF_ROLES-style "every
+// tier gets a row" doesn't apply here: TIER_LIMITS (billing.constants.ts)
+// is the single source of truth for what each tier actually includes.
+enum SubscriptionTier {
+  STARTER
+  PLUS
+  GROWTH
+  PRO
+  SCALE
+  ENTERPRISE
+}
+
+// Where an org's subscription currently stands. TRIALING and ACTIVE are
+// both "in good standing" (full access per the org's tier); PAST_DUE is
+// a grace window after a failed/missed renewal charge; EXPIRED is the
+// trial or grace period having run out with no successful payment —
+// this is what the login-time expiry check and the immediate "your
+// subscription has run out" popup key off (see auth.service.ts's /login
+// response and the frontend's billing-guard interceptor). CANCELLED is
+// an org that explicitly won't renew (still honors currentPeriodEnd,
+// then becomes EXPIRED).
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  EXPIRED
+}
+
+enum BillingCycle {
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  ANNUAL
+}
+
+// Whether a SubscriptionEvent row represents something that worked,
+// something that failed, or just an informational note (e.g. a
+// cancellation, or a checkout being started before its outcome is
+// known yet) — lets the billing history UI badge rows without having
+// to parse eventType strings itself.
+enum SubscriptionEventOutcome {
+  SUCCESS
+  FAILED
+  INFO
+}
+
+// Where a SubscriptionEvent came from — WEBHOOK (Cashfree pushed it),
+// SYNC (BillingService.syncFromCashfree pulled it), or CHECKOUT (this
+// API itself, right when a checkout is started/fails to even reach
+// Cashfree). Deliberately has NO "test"/"reset" value — resetToTrial
+// is purely a testing tool and never writes to this table at all, so
+// this history stays invoice/audit-grade real activity only.
+enum SubscriptionEventSource {
+  WEBHOOK
+  SYNC
+  CHECKOUT
+}
+
 enum BranchStatus {
   ACTIVE
   INACTIVE
@@ -116,6 +181,18 @@ enum PlanDuration {
   ANNUAL
   CLASS_PACK
   DROP_IN
+}
+
+// Personal-training duration — intentionally separate from
+// PlanDuration (membership plans don't have a HALF_YEARLY option, and
+// PT's own month-count mapping — 1/3/6/12 — is independent of
+// whatever units a membership plan happens to use). See
+// Member.ptDuration and MembersService's ptDurationMonths().
+enum PtDuration {
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  YEARLY
 }
 
 // Offer types configurable per plan. Definitions only for now (same as
@@ -176,33 +253,124 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  users     User[]
-  branches  Branch[]
-  leads     Lead[]
-  employees Employee[]
-  jobTitles  JobTitle[]
-  payslips   Payslip[]
-  reviews    Review[]
-  appraisals Appraisal[]
-  plans      MembershipPlan[]
-  offers    Offer[]
-  members   Member[]
-  expenses  Expense[]
+  // ---- SaaS platform subscription (Organization paying FOR FitNexus
+  // itself — not the member-payment flow, which is a separate, later
+  // concern). subscriptionTier is chosen UP FRONT at signup (defaults
+  // to GROWTH if the signup form didn't send one) and the trial itself
+  // is scoped to that tier's limits — see BillingService.effectiveLimits,
+  // which no longer has a separate "full access while trialing" branch.
+  // It can still be null for a handful of pre-existing rows seeded
+  // before this column was required; effectiveLimits falls back to
+  // STARTER's limits in that case. currentPeriodEnd is what the
+  // dashboard's countdown widget and the login-time expiry check both
+  // read — it's the trial end date while TRIALING, and the paid
+  // period's renewal date once a subscription starts.
+  subscriptionTier   SubscriptionTier?
+  subscriptionStatus SubscriptionStatus @default(TRIALING)
+  billingCycle       BillingCycle?
+  trialEndsAt        DateTime?
+  currentPeriodEnd   DateTime?
+
+  // Cashfree's own identifiers for this org's mandate/subscription —
+  // null until they've actually gone through checkout once.
+  cashfreeCustomerId String?
+
+  // cf_subscription_id — Cashfree's own internal reference, returned
+  // from create-subscription. Looked up against THIS field when a
+  // webhook event comes in (see BillingService.handleWebhook), since
+  // that's what the webhook payload carries.
+  cashfreeSubscriptionId String? @unique
+
+  // subscription_id — the id WE generated and sent when creating the
+  // subscription (see BillingService.checkout). Cashfree's own
+  // fetch/cancel-subscription endpoints take THIS id in the URL path,
+  // not cf_subscription_id above — the two are not interchangeable
+  // (see BillingService.syncFromCashfree, which uses this one).
+  cashfreeSubscriptionRef String? @unique
+
+  // Full append-only history of every subscription/payment outcome —
+  // see SubscriptionEvent below. This is the only place that keeps
+  // anything beyond the org's current snapshot (tier/status/
+  // currentPeriodEnd above), which gets overwritten on every change.
+  subscriptionEvents SubscriptionEvent[]
+
+  users                  User[]
+  branches               Branch[]
+  leads                  Lead[]
+  employees              Employee[]
+  jobTitles              JobTitle[]
+  payslips               Payslip[]
+  reviews                Review[]
+  appraisals             Appraisal[]
+  plans                  MembershipPlan[]
+  offers                 Offer[]
+  members                Member[]
+  expenses               Expense[]
   leaveAllocationConfigs LeaveAllocationConfig[]
   leaveBalances          LeaveBalance[]
   leaveRequests          LeaveRequest[]
-  biometricDevices      BiometricDevice[]
-  attendancePunches     AttendancePunch[]
-  attendanceDayRecords  AttendanceDayRecord[]
-  holidays              Holiday[]
-  alerts                Alert[]
+  biometricDevices       BiometricDevice[]
+  attendancePunches      AttendancePunch[]
+  attendanceDayRecords   AttendanceDayRecord[]
+  holidays               Holiday[]
+  alerts                 Alert[]
 
-  notifications        Notification[]
-  notificationSetup    NotificationSetup?
-  notificationConfigs  NotificationConfig[]
-  rolePermissions      RolePermission[]
+  notifications       Notification[]
+  notificationSetup   NotificationSetup?
+  notificationConfigs NotificationConfig[]
+  rolePermissions     RolePermission[]
+
+  formTemplates  FormTemplate[]
+  formShareLinks FormShareLink[]
+  dietPlans      DietPlan[]
+  workoutPlans   WorkoutPlan[]
 
   @@map("organizations")
+}
+
+// Append-only billing/payment history — every SubscriptionEvent row is
+// one thing that actually happened (a checkout started, a charge
+// succeeded, a charge failed, a cancellation, etc), never updated
+// after insert. This is what the Billing page's history/invoice list
+// reads from — the Organization's own subscription* fields only ever
+// hold the current snapshot, so without this table there would be no
+// way to see past activity at all. Deliberately NOT written to by the
+// test-only BillingService.resetToTrial — that stays purely a testing
+// tool and must never appear in what is otherwise an invoice/audit
+// trail of real activity.
+model SubscriptionEvent {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  // The raw Cashfree event type (SUBSCRIPTION_ACTIVATED,
+  // SUBSCRIPTION_CHARGE_SUCCESS, SUBSCRIPTION_CHARGE_FAILED, …) for a
+  // WEBHOOK/SYNC-sourced row, or a synthetic one for a CHECKOUT-sourced
+  // row (CHECKOUT_STARTED / CHECKOUT_FAILED).
+  eventType String
+  outcome   SubscriptionEventOutcome
+  source    SubscriptionEventSource
+
+  // A snapshot of what this event was about — not a live reference,
+  // so it stays accurate even if the org's tier later changes again.
+  tier         SubscriptionTier?
+  billingCycle BillingCycle?
+  amountInr    Decimal?         @db.Decimal(10, 2)
+
+  // Human-readable detail — required reading for any FAILED row (the
+  // actual Cashfree error message, e.g. "plan_details.plan_max_amount
+  // : should not be empty"), optional for SUCCESS/INFO rows.
+  description String?
+
+  // The full raw webhook/API payload, kept for debugging — Cashfree's
+  // exact response shapes have repeatedly needed verifying against
+  // their live docs during this integration.
+  rawPayload Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId, createdAt])
+  @@map("subscription_events")
 }
 
 model Branch {
@@ -249,16 +417,16 @@ model Branch {
   // every branch should have a deliberate value, not a silent 0.
   memberCount Int
 
-  leads     Lead[]
-  employees Employee[]
-  staff     User[]
-  plans     MembershipPlan[]
-  members   Member[]
-  expenses  Expense[]
-  leaveRequests          LeaveRequest[]
-  alertsTargeted         Alert[]           @relation("AlertAudienceBranch")
-  biometricDevices       BiometricDevice[]
-  attendancePunches      AttendancePunch[]
+  leads             Lead[]
+  employees         Employee[]
+  staff             User[]
+  plans             MembershipPlan[]
+  members           Member[]
+  expenses          Expense[]
+  leaveRequests     LeaveRequest[]
+  alertsTargeted    Alert[]           @relation("AlertAudienceBranch")
+  biometricDevices  BiometricDevice[]
+  attendancePunches AttendancePunch[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -291,16 +459,24 @@ model MembershipPlan {
   price    Decimal      @db.Decimal(10, 2)
   duration PlanDuration
 
+  // Both optional — null startDate means available immediately, null
+  // endDate means it never expires (unchanged from the original
+  // behavior). When set, a plan outside [startDate, endDate] can't be
+  // newly assigned to a member (see MembersService), but members already
+  // on it are never retroactively affected.
+  startDate DateTime?
+  endDate   DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  members Member[]
 
   // A branch can't have two plans with the same name — same
   // case-insensitive pre-check pattern as Branch.location (see
   // PlansService.assertUniqueName).
   @@unique([branchId, name], name: "plans_branch_name_unique")
   @@map("membership_plans")
-
-  members Member[]
 }
 
 // Independent, org-wide discount/promo catalog — like a coupon: not tied
@@ -328,12 +504,18 @@ model Offer {
 
   isActive Boolean @default(true)
 
+  // Same optional start/end-date convention as MembershipPlan — see
+  // its comment. Independent of isActive: isActive is a manual on/off
+  // switch, these are a scheduled window.
+  startDate DateTime?
+  endDate   DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@map("offers")
-
   members Member[]
+
+  @@map("offers")
 }
 
 // Member Management (spec section 4) first pass: core record + plan/offer
@@ -411,6 +593,50 @@ model Member {
   // Snapshot of what was actually charged — see the doc comment above.
   price Decimal @db.Decimal(10, 2)
 
+  // Partial-payment support (single split, not installments) — how
+  // much of `price` has actually been collected so far. Nullable
+  // rather than defaulted to `price`, so the migration doesn't have
+  // to guess a value for every pre-existing row: null is treated
+  // everywhere in the app as "fully paid" (balance 0), same as every
+  // member before this feature existed. MembersService.create always
+  // sets it explicitly going forward (to `price` for a normal
+  // full-payment signup, or less for a partial one). balanceDue is
+  // always derived as price - (amountPaid ?? price), never stored
+  // separately. paymentFollowUpDate is the one reminder date for
+  // collecting the rest — cleared once the balance reaches 0. The two
+  // notify flags control who NotificationsCronService's
+  // payment-reminder sweep WhatsApps on that date (member, gym owner,
+  // both, or neither if both are false).
+  amountPaid               Decimal?  @db.Decimal(10, 2)
+  paymentFollowUpDate      DateTime?
+  notifyMemberOnPaymentDue Boolean   @default(true)
+  notifyGymOnPaymentDue    Boolean   @default(true)
+
+  // Personal Training — optional add-on, toggled on the Membership
+  // wizard step (requires assignedTrainerEmployeeId to also be set —
+  // enforced in MembersService, not here) with its own duration/rate/
+  // dates entered on the Payment step. Deliberately NOT tied to
+  // Offer/PlanDuration — see PtDuration's doc comment — and never
+  // discounted by a membership Offer (offers only ever adjust the
+  // membership's own price/duration, per product decision). ptEndDate
+  // is computed (ptStartDate + ptDuration's months), never typed
+  // directly, same pattern as Member.endDate; it must fall on or
+  // before the membership's own endDate (validated in MembersService).
+  // ptTotal is a snapshot (ptRatePerMonth × duration months) that
+  // folds into the same combined price/amountPaid/balance the
+  // membership itself uses (see MembersService.create/update), but is
+  // always itemized as its own line, separate from the membership
+  // price, in both the WhatsApp invoice text and the invoice PDF.
+  // Treated as expired purely by date (ptEndDate in the past) — no
+  // cron flips a status, nothing here gets cleared automatically, so
+  // a member's PT history stays intact after it lapses.
+  hasPersonalTrainer Boolean     @default(false)
+  ptDuration         PtDuration?
+  ptRatePerMonth     Decimal?    @db.Decimal(10, 2)
+  ptStartDate        DateTime?
+  ptEndDate          DateTime?
+  ptTotal            Decimal?    @db.Decimal(10, 2)
+
   status MemberStatus @default(ACTIVE)
 
   // Set only on the secondary member of a COUPLE-offer pairing; points
@@ -432,9 +658,23 @@ model Member {
   heightCm     Decimal?  @db.Decimal(5, 2)
   goalWeightKg Decimal?  @db.Decimal(5, 2)
 
-  metricEntries MemberMetricEntry[]
+  metricEntries        MemberMetricEntry[]
+  payments             MemberPayment[]
   biometricEnrollments BiometricEnrollment[]
   attendancePunches    AttendancePunch[]
+
+  formShareLinks FormShareLink[]
+  dietPlans      DietPlan[]
+  workoutPlans   WorkoutPlan[]
+  // Single persistent (not single-use) token for this member's public
+  // "my plans" page — distinct from FormShareLink's single-use tokens,
+  // since the diet/workout page is meant to be bookmarked and revisited.
+  publicAccess   MemberPublicAccess?
+  // Separate persistent token just for the invoice PDF link — kept
+  // apart from publicAccess above so a leaked invoice link can't also
+  // be used to reach this member's fitness page (see
+  // MemberInvoiceAccess's doc comment).
+  invoiceAccess  MemberInvoiceAccess?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -459,10 +699,18 @@ model MemberMetricEntry {
 
   recordedAt DateTime @default(now())
 
-  weightKg Decimal  @db.Decimal(5, 2)
-  chestCm  Decimal? @db.Decimal(5, 2)
-  waistCm  Decimal? @db.Decimal(5, 2)
-  hipsCm   Decimal? @db.Decimal(5, 2)
+  weightKg   Decimal  @db.Decimal(5, 2)
+  chestCm    Decimal? @db.Decimal(5, 2)
+  waistCm    Decimal? @db.Decimal(5, 2)
+  hipsCm     Decimal? @db.Decimal(5, 2)
+  // Added alongside chest/waist/hips — full-body tape measurements
+  // (arms = biceps, thigh = upper leg, calf = lower leg, shoulders)
+  // for a more complete muscle-measurement check-in, same optional/
+  // frozen-at-creation treatment as the original three.
+  armsCm      Decimal? @db.Decimal(5, 2)
+  thighCm     Decimal? @db.Decimal(5, 2)
+  calfCm      Decimal? @db.Decimal(5, 2)
+  shouldersCm Decimal? @db.Decimal(5, 2)
 
   bmi       Decimal @db.Decimal(4, 1)
   bmiStatus String
@@ -477,6 +725,47 @@ model MemberMetricEntry {
 
   @@index([memberId, recordedAt])
   @@map("member_metric_entries")
+}
+
+// One row per actual payment received from a member — the initial
+// checkout payment (full or partial), and optionally one more row when
+// a remaining balance is later settled (see Member.amountPaid's doc
+// comment — single split, not installments, so a member has at most
+// two of these). Both the WhatsApp invoice text (buildInvoiceMessage)
+// and the downloadable PDF invoice (InvoicePdfService) render from
+// this same ledger, so they never disagree with each other.
+model MemberPayment {
+  id       String @id @default(cuid())
+  memberId String
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  amount Decimal  @db.Decimal(10, 2)
+  paidAt DateTime @default(now())
+  note   String?
+
+  createdAt DateTime @default(now())
+
+  @@index([memberId, paidAt])
+  @@map("member_payments")
+}
+
+// Dedicated public-access token for a member's downloadable invoice
+// PDF — deliberately its OWN table rather than reusing
+// MemberPublicAccess (the member's diet/workout public-page token).
+// A leaked invoice link (forwarded in a chat, left in browser history
+// on a shared phone) should only ever expose that one PDF, never also
+// grant access to the member's fitness plan page — keeping the two
+// tokens separate caps the blast radius of either one leaking.
+model MemberInvoiceAccess {
+  id       String @id @default(cuid())
+  memberId String @unique
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  token String @unique
+
+  createdAt DateTime @default(now())
+
+  @@map("member_invoice_access")
 }
 
 model Lead {
@@ -516,10 +805,10 @@ model Lead {
   createdByUserId String?
   createdByUser   User?   @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
 
-  status     LeadStatus @default(NEW)
+  status          LeadStatus @default(NEW)
   // Only meaningful when status is LOST — the service enforces this is
   // present when a lead is marked lost, and logs it as a timeline entry.
-  lostReason String?
+  lostReason      String?
   // Only meaningful when status is CONVERTED — the "Conclude" checkbox's
   // comment for the converted outcome (lostReason plays the same role
   // for the LOST outcome). Service enforces this is present when a lead
@@ -579,9 +868,9 @@ model Employee {
   branchId String
   branch   Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
-  name  String
-  email String?
-  phone String
+  name     String
+  email    String?
+  phone    String
   photoUrl String?
 
   // Free-form job title, matched against this org's JobTitle list (see
@@ -591,7 +880,7 @@ model Employee {
   // off this string: the three seeded names map to their matching
   // permission role, anything else (including custom titles and Other)
   // falls back to the generic STAFF role.
-  role   String @default("OTHER")
+  role   String           @default("OTHER")
   status EmploymentStatus @default(ACTIVE)
 
   joinDate    DateTime
@@ -619,8 +908,8 @@ model Employee {
   // Members this employee is the assigned trainer for.
   assignedMembers Member[]
 
-  leaveBalances LeaveBalance[]
-  leaveRequests LeaveRequest[]
+  leaveBalances        LeaveBalance[]
+  leaveRequests        LeaveRequest[]
   biometricEnrollments BiometricEnrollment[]
   attendancePunches    AttendancePunch[]
   attendanceDayRecords AttendanceDayRecord[]
@@ -633,6 +922,10 @@ model Employee {
   payslips         Payslip[]
   reviews          Review[]
   appraisals       Appraisal[]
+
+  dietPlansAsTrainer    DietPlan[]
+  workoutPlansAsTrainer WorkoutPlan[]
+  workoutSetsLogged     WorkoutSet[]
 
   @@index([organizationId, branchId])
   @@map("employees")
@@ -655,15 +948,27 @@ model SalaryComponent {
   employeeId String
   employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
-  name    String
-  type    SalaryComponentType
-  percent Decimal @db.Decimal(5, 2)
+  name   String
+  type   SalaryComponentType
+  mode   SalaryComponentMode @default(PERCENT)
+  // Meaningful only when mode = PERCENT (percentage of the employee's
+  // basicPay). Kept populated (as 0) when mode = FLAT so existing
+  // non-null constraints/queries don't need to change.
+  percent Decimal            @db.Decimal(5, 2)
+  // Meaningful only when mode = FLAT (a fixed rupee amount, independent
+  // of basicPay). Null when mode = PERCENT.
+  amount  Decimal?           @db.Decimal(10, 2)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([employeeId])
   @@map("salary_components")
+}
+
+enum SalaryComponentMode {
+  PERCENT
+  FLAT
 }
 
 // One employee's payroll result for one calendar month — generated on
@@ -688,7 +993,7 @@ model Payslip {
   year  Int
   month Int // 1-12
 
-  basicPay Decimal @db.Decimal(12, 2)
+  basicPay           Decimal @db.Decimal(12, 2)
   // Snapshot of the SalaryComponent rows used, each with the computed
   // amount at generation time: [{ name, type, percent, amount }, ...].
   componentsSnapshot Json
@@ -739,8 +1044,8 @@ model Review {
   rating         Int? // 1-5, optional — some reviews are notes-only
   notes          String
 
-  status       ReviewStatus @default(PENDING_EMPLOYEE)
-  signedOffAt  DateTime?
+  status      ReviewStatus @default(PENDING_EMPLOYEE)
+  signedOffAt DateTime?
 
   responses ReviewResponse[]
 
@@ -758,7 +1063,7 @@ model ReviewResponse {
   reviewId String
   review   Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
 
-  authorType ReviewResponseAuthor
+  authorType   ReviewResponseAuthor
   authorUserId String?
   message      String
 
@@ -833,7 +1138,7 @@ model JobTitle {
 }
 
 model User {
-  id             String    @id @default(cuid())
+  id             String       @id @default(cuid())
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
@@ -860,18 +1165,27 @@ model User {
   // Links a staff login back to the Employee record it was created
   // from — null for the owner (who has no Employee record). Unique
   // since a login is 1:1 with the employee it belongs to.
-  employeeId String?  @unique
+  employeeId String?   @unique
   employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   emailVerifiedAt DateTime?
   phoneVerifiedAt DateTime?
+
+  // Set to a fresh random value every successful login (see
+  // AuthService.issueToken) and embedded in that login's JWT as the
+  // `sid` claim. JwtStrategy compares the two on every authenticated
+  // request — a mismatch means a newer login has happened elsewhere
+  // since this token was issued, so the request is rejected (enforces
+  // "one device per login at a time"). Null means this login has never
+  // been used (or was explicitly logged out — see AuthService.logout).
+  currentSessionId String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   otpCodes OtpCode[]
 
-  approvedLeaveRequests LeaveRequest[] @relation("LeaveApprover")
+  approvedLeaveRequests LeaveRequest[]   @relation("LeaveApprover")
   alertDismissals       AlertDismissal[]
   alertsTargetedToMe    Alert[]          @relation("AlertAudienceUser")
 
@@ -911,9 +1225,9 @@ model RolePermission {
 }
 
 model OtpCode {
-  id      String     @id @default(cuid())
-  userId  String
-  user    User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   purpose OtpPurpose
   channel OtpChannel
@@ -941,6 +1255,21 @@ enum NotificationType {
   BIRTHDAY_EMPLOYEE
   BIRTHDAY_MEMBER
   MEMBERSHIP_EXPIRY
+  // One-time nudge to the org OWNER that a member's Personal Training
+  // term is ending soon — unlike MEMBERSHIP_EXPIRY (which reaches the
+  // member directly), this is staff-facing only, since renewing PT is
+  // a sales/upsell action the gym does, not something the member signs
+  // up for on their own. See NotificationsCronService.checkPtExpiry.
+  PT_EXPIRY
+  // Daily renewal nudge to the org OWNER for as long as the org stays
+  // hard-locked-out after its trial/paid period has run out — see
+  // NotificationsCronService.checkSubscriptionLockedReminder. This is
+  // the ONE notification type that keeps firing while an org is
+  // locked out; every other type is suppressed for a locked-out org
+  // (see NotificationsCronService.getLockedOutOrganizationIds), since
+  // reminding someone to renew their membership at a gym whose
+  // software doesn't work right now is pointless noise.
+  SUBSCRIPTION_LOCKED
 }
 
 enum NotificationSeverity {
@@ -1015,8 +1344,8 @@ model NotificationConfig {
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  type    NotificationType
-  enabled Boolean              @default(true)
+  type     NotificationType
+  enabled  Boolean              @default(true)
   severity NotificationSeverity @default(INFO)
 
   inAppEnabled    Boolean @default(true)
@@ -1049,7 +1378,7 @@ model Expense {
   branch   Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   category ExpenseCategory
-  amount   Decimal @db.Decimal(10, 2)
+  amount   Decimal         @db.Decimal(10, 2)
 
   // When the expense was actually incurred (not when it was logged in
   // the system — those can differ, e.g. entering last week's electricity
@@ -1141,7 +1470,7 @@ model LeaveRequest {
   // The Branch Manager (or Owner, if the applicant is a Branch
   // Manager) who approved/rejected this request. Null while PENDING.
   approverUserId String?
-  approverUser   User?   @relation("LeaveApprover", fields: [approverUserId], references: [id], onDelete: SetNull)
+  approverUser   User?     @relation("LeaveApprover", fields: [approverUserId], references: [id], onDelete: SetNull)
   decisionNote   String?
   decidedAt      DateTime?
 
@@ -1260,9 +1589,9 @@ model BiometricEnrollment {
 
   personType PunchPersonType
   employeeId String?
-  employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee   Employee?       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   memberId   String?
-  member     Member?   @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  member     Member?         @relation(fields: [memberId], references: [id], onDelete: Cascade)
 
   createdAt DateTime @default(now())
 
@@ -1271,7 +1600,7 @@ model BiometricEnrollment {
 }
 
 model AttendancePunch {
-  id             String @id @default(cuid())
+  id             String       @id @default(cuid())
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
@@ -1308,7 +1637,7 @@ model AttendancePunch {
 }
 
 model AttendanceDayRecord {
-  id             String @id @default(cuid())
+  id             String       @id @default(cuid())
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
@@ -1342,7 +1671,6 @@ model Holiday {
   @@unique([organizationId, date])
   @@map("holidays")
 }
-
 
 // ---- Login alerts ----
 // Owner-configured notices shown right after login. A valid window
@@ -1401,4 +1729,342 @@ model AlertDismissal {
 
   @@unique([alertId, userId])
   @@map("alert_dismissals")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// Dynamic form builder — custom review/feedback forms an owner builds
+// from the admin panel, shared with members via a single-use link
+// (WhatsApp + QR) and filled out on a public, unauthenticated page.
+// See src/forms/ — discussed and scoped before implementation, not an
+// ad-hoc addition.
+// ──────────────────────────────────────────────────────────────────
+
+enum FormFieldType {
+  SHORT_TEXT
+  LONG_TEXT
+  RATING // 1-5
+  SINGLE_CHOICE
+  MULTI_CHOICE
+  YES_NO
+  NUMBER
+  DATE
+}
+
+// The reusable "shape" of a form — an owner creates one of these once
+// (e.g. "Trainer feedback") and generates many FormShareLinks from it
+// over time, or creates a fresh one per use. Never deleted when a
+// share link still references it (Restrict) so historical submissions
+// always have field definitions to render against.
+model FormTemplate {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  name        String
+  description String?
+
+  fields     FormField[]
+  shareLinks FormShareLink[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId])
+  @@map("form_templates")
+}
+
+model FormField {
+  id             String       @id @default(cuid())
+  formTemplateId String
+  formTemplate   FormTemplate @relation(fields: [formTemplateId], references: [id], onDelete: Cascade)
+
+  label    String
+  type     FormFieldType
+  required Boolean       @default(false)
+  // Only meaningful for SINGLE_CHOICE/MULTI_CHOICE — the selectable
+  // option labels, in display order.
+  options  String[]
+  order    Int           @default(0)
+
+  answers FormAnswer[]
+
+  @@index([formTemplateId])
+  @@map("form_fields")
+}
+
+// One row per generated, single-use public link. Always tied to a
+// member (no anonymous/reusable links — see the product discussion:
+// every send generates a fresh link) so "one submission per member"
+// is enforced here, not inferred elsewhere. usedAt is set the moment
+// a submission is recorded, after which the link is dead — re-fetching
+// the public page with a used token shows "already submitted" instead
+// of the form.
+model FormShareLink {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  formTemplateId String
+  formTemplate   FormTemplate @relation(fields: [formTemplateId], references: [id], onDelete: Restrict)
+
+  memberId String
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  // Long, unguessable, unrelated to the member's real id — this is
+  // the entire access control for the public page (see the product
+  // discussion: token-only, no phone/OTP check).
+  token String @unique
+
+  usedAt DateTime?
+
+  submission FormSubmission?
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId])
+  @@index([memberId])
+  @@map("form_share_links")
+}
+
+model FormSubmission {
+  id              String        @id @default(cuid())
+  formShareLinkId String        @unique
+  formShareLink   FormShareLink @relation(fields: [formShareLinkId], references: [id], onDelete: Cascade)
+
+  answers FormAnswer[]
+
+  submittedAt DateTime @default(now())
+
+  @@map("form_submissions")
+}
+
+model FormAnswer {
+  id               String         @id @default(cuid())
+  formSubmissionId String
+  formSubmission   FormSubmission @relation(fields: [formSubmissionId], references: [id], onDelete: Cascade)
+
+  formFieldId String
+  formField   FormField @relation(fields: [formFieldId], references: [id], onDelete: Cascade)
+
+  // Exactly one of these is populated, depending on FormField.type —
+  // kept as separate typed columns (rather than one JSON blob) so
+  // RATING/NUMBER averages can be computed with a plain SQL aggregate
+  // instead of parsing JSON for every submission.
+  textValue    String?
+  numberValue  Decimal? @db.Decimal(10, 2)
+  booleanValue Boolean?
+  choiceValues String[]
+
+  @@index([formSubmissionId])
+  @@index([formFieldId])
+  @@map("form_answers")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// Diet & workout plans — trainer-authored inside the authenticated
+// app, viewed (and for workouts, partly logged) by the member through
+// a single persistent token-only public page. See src/fitness/.
+// ──────────────────────────────────────────────────────────────────
+
+model DietPlan {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  memberId String
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  // Snapshot of who authored it — SetNull (not Cascade) so deleting
+  // the employee record later doesn't delete the plan, same pattern
+  // as Member.assignedTrainerEmployee.
+  trainerEmployeeId String?
+  trainerEmployee   Employee? @relation(fields: [trainerEmployeeId], references: [id], onDelete: SetNull)
+
+  title String
+  notes String?
+
+  items DietPlanItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId])
+  @@index([memberId])
+  @@map("diet_plans")
+}
+
+model DietPlanItem {
+  id         String   @id @default(cuid())
+  dietPlanId String
+  dietPlan   DietPlan @relation(fields: [dietPlanId], references: [id], onDelete: Cascade)
+
+  // Free-text meal slot label (Breakfast, Lunch, Snack, ...) rather
+  // than a fixed enum — gyms vary a lot in how they structure diets.
+  mealLabel   String
+  description String
+  order       Int    @default(0)
+
+  @@index([dietPlanId])
+  @@map("diet_plan_items")
+}
+
+model WorkoutPlan {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  memberId String
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  trainerEmployeeId String?
+  trainerEmployee   Employee? @relation(fields: [trainerEmployeeId], references: [id], onDelete: SetNull)
+
+  title String
+  notes String?
+
+  exercises WorkoutPlanExercise[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([organizationId])
+  @@index([memberId])
+  @@map("workout_plans")
+}
+
+model WorkoutPlanExercise {
+  id            String      @id @default(cuid())
+  workoutPlanId String
+  workoutPlan   WorkoutPlan @relation(fields: [workoutPlanId], references: [id], onDelete: Cascade)
+
+  name           String
+  // Optional tag used only to drive the trainer-facing exercise
+  // picker's muscle-group body-diagram highlight (see
+  // MUSCLE_GROUPS/exercise-catalog.ts on the frontend) — purely
+  // presentational, never read by any backend logic. Null for
+  // exercises added before this field existed, or freely typed
+  // instead of picked from the catalog.
+  muscleGroup    String?
+  // Optional day-of-split tag (1-7) for trainers who want to spread a
+  // plan across up to 7 named days (Day 1, Day 2, ...) — null means
+  // the exercise isn't assigned to a specific day and shows in the
+  // plan's flat/unsorted section. Purely a grouping label; doesn't
+  // affect scheduling or any backend logic.
+  day            Int?
+  targetSets     Int
+  targetReps     Int
+  targetWeightKg Decimal? @db.Decimal(6, 2)
+  order          Int      @default(0)
+
+  sets WorkoutSet[]
+
+  @@index([workoutPlanId])
+  @@map("workout_plan_exercises")
+}
+
+enum WorkoutSetLoggedBy {
+  TRAINER
+  MEMBER
+}
+
+// Actual performed sets — the progressive-overload history. Both
+// sides write here: a trainer from the authenticated app, a member
+// self-reporting from their public token-only page. Deliberately
+// append-only from the member's side (no update/delete endpoint for
+// MEMBER-logged rows — see FitnessService) so a member can't quietly
+// rewrite their own history; loggedBy + loggedByEmployeeId keep
+// trainer-observed and self-reported entries visibly distinct rather
+// than one silently overwriting the other.
+model WorkoutSet {
+  id                    String              @id @default(cuid())
+  workoutPlanExerciseId String
+  workoutPlanExercise   WorkoutPlanExercise @relation(fields: [workoutPlanExerciseId], references: [id], onDelete: Cascade)
+
+  performedAt DateTime @default(now())
+  setNumber   Int
+  reps        Int
+  weightKg    Decimal  @db.Decimal(6, 2)
+
+  loggedBy           WorkoutSetLoggedBy
+  // Set only when loggedBy = TRAINER.
+  loggedByEmployeeId String?
+  loggedByEmployee   Employee?          @relation(fields: [loggedByEmployeeId], references: [id], onDelete: SetNull)
+
+  @@index([workoutPlanExerciseId])
+  @@index([workoutPlanExerciseId, performedAt])
+  @@map("workout_sets")
+}
+
+// One persistent (not single-use) token per member, unlocking their
+// public "my plans" page (diet + workout tabs). Separate from
+// FormShareLink's single-use tokens — this one is meant to be
+// bookmarked/revisited, generated once lazily the first time a
+// trainer shares it (see FitnessService.getOrCreatePublicAccess).
+model MemberPublicAccess {
+  id       String @id @default(cuid())
+  memberId String @unique
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  token String @unique
+
+  createdAt DateTime @default(now())
+
+  @@map("member_public_access")
+}
+
+// A single-tier "who runs the whole platform" identity — deliberately
+// NOT a User row (those are always scoped to one Organization) and not
+// reachable through the normal /auth/login flow. Backs the separate
+// /platform-admin/* API + the frontend's /admin-portal route, which
+// together give the FitNexus operator (not any gym owner) a
+// cross-tenant view: every organization, signup/checkout funnel, and
+// MRR — see PlatformAdminService.overview(). Expected to stay a
+// handful of rows at most (really just one, in practice).
+model PlatformAdmin {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@map("platform_admins")
+}
+
+enum PlatformExpenseCategory {
+  HOSTING
+  SERVER
+  DATABASE
+  MARKETING
+  DEVELOPMENT
+  WHATSAPP
+  PAYMENT_GATEWAY
+  OTHER
+}
+
+enum PlatformExpenseFrequency {
+  ONE_TIME
+  MONTHLY
+  ANNUAL
+}
+
+// Your own running-the-business costs (Render/Vercel/Supabase bills,
+// ad spend, a dev's one-off invoice, WhatsApp/Cashfree fees, etc.) —
+// entered by hand from /admin-portal, since none of this is something
+// FitNexus-the-product can observe on its own. This is what turns the
+// overview's revenue number (MRR, from Organization/SubscriptionEvent)
+// into an actual profit picture — see PlatformAdminService.overview's
+// profitInr/monthlyRecurringExpenseInr.
+model PlatformExpense {
+  id         String                    @id @default(cuid())
+  category   PlatformExpenseCategory
+  label      String
+  amountInr  Decimal                   @db.Decimal(10, 2)
+  frequency  PlatformExpenseFrequency
+  incurredAt DateTime
+  notes      String?
+  createdAt  DateTime                  @default(now())
+  updatedAt  DateTime                  @updatedAt
+
+  @@index([category])
+  @@map("platform_expenses")
 }

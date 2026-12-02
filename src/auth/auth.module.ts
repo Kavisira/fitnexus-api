@@ -8,11 +8,17 @@ import { OtpService } from './otp.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { PermissionGuard } from './guards/permission.guard';
 import { RolesModule } from '../roles/roles.module';
+import { WhatsappModule } from '../whatsapp/whatsapp.module';
+import { BillingModule } from '../billing/billing.module';
+import { EmailModule } from '../email/email.module';
 
 @Module({
   imports: [
     PassportModule,
     RolesModule,
+    WhatsappModule,
+    BillingModule,
+    EmailModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
