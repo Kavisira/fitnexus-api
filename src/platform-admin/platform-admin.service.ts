@@ -3,7 +3,7 @@ import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { PlatformExpenseFrequency, SubscriptionStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { TIER_MONTHLY_PRICE_INR } from '../billing/billing.constants';
+import { BILLING_CYCLE_PERIOD_DAYS, TIER_MONTHLY_PRICE_INR, priceForCycle } from '../billing/billing.constants';
 import { PlatformAdminLoginDto } from './dto/platform-admin-login.dto';
 import { CreatePlatformExpenseDto, UpdatePlatformExpenseDto } from './dto/platform-expense.dto';
 
@@ -196,7 +196,15 @@ export class PlatformAdminService {
       const monthly = TIER_MONTHLY_PRICE_INR[org.subscriptionTier];
       activePayingByTier.set(org.subscriptionTier, (activePayingByTier.get(org.subscriptionTier) ?? 0) + 1);
       if (monthly === null) continue; // ENTERPRISE — no listed price, not counted
-      const contribution = org.billingCycle === 'ANNUAL' ? (monthly * 10) / 12 : monthly;
+      // Monthly-equivalent contribution for any billing cycle — the
+      // actual (possibly discounted) price for that cycle, prorated by
+      // (30 days / this cycle's period), rather than hardcoding just
+      // the old MONTHLY/ANNUAL split now that QUARTERLY/HALF_YEARLY
+      // exist too.
+      const cycle = org.billingCycle ?? 'MONTHLY';
+      const periodDays = BILLING_CYCLE_PERIOD_DAYS[cycle];
+      const cyclePrice = priceForCycle(org.subscriptionTier, cycle) ?? monthly;
+      const contribution = (cyclePrice / periodDays) * 30;
       mrrInr += contribution;
       mrrByTier.set(org.subscriptionTier, (mrrByTier.get(org.subscriptionTier) ?? 0) + contribution);
     }

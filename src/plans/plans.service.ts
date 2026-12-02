@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreatePlanDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
@@ -46,10 +46,26 @@ export class PlansService {
         name: dto.name,
         price: dto.price,
         duration: dto.duration,
+        startDate: this.parseOptionalDate(dto.startDate, 'Start date') ?? null,
+        endDate: this.parseOptionalDate(dto.endDate, 'End date') ?? null,
       },
       include: { branch: { select: BRANCH_SELECT } },
     });
   }
+
+  /** Parses an optional ISO date string (or null to clear) into a Date
+   * or null, throwing on anything that doesn't parse. Shared by Plans
+   * and would be by Offers too if they lived in the same service. */
+  private parseOptionalDate(value: string | null | undefined, field: string): Date | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) {
+      throw new BadRequestException(`${field} is not a valid date.`);
+    }
+    return d;
+  }
+
 
   /** ownBranchId narrows the list to a single branch — passed for staff
    * users (Trainer/Manager/Front Desk), who only ever see their own
@@ -90,9 +106,19 @@ export class PlansService {
       await this.assertUniqueName(targetBranchId, plan.name, id);
     }
 
+    const startDate = this.parseOptionalDate(dto.startDate, 'Start date');
+    const endDate = this.parseOptionalDate(dto.endDate, 'End date');
+
     return this.prisma.membershipPlan.update({
       where: { id },
-      data: { ...dto },
+      data: {
+        ...(dto.branchId !== undefined ? { branchId: dto.branchId } : {}),
+        ...(dto.name !== undefined ? { name: dto.name } : {}),
+        ...(dto.price !== undefined ? { price: dto.price } : {}),
+        ...(dto.duration !== undefined ? { duration: dto.duration } : {}),
+        ...(startDate !== undefined ? { startDate } : {}),
+        ...(endDate !== undefined ? { endDate } : {}),
+      },
       include: { branch: { select: BRANCH_SELECT } },
     });
   }

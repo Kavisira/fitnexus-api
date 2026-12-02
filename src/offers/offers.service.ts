@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateOfferDto } from './dto/create-offer.dto';
 import { UpdateOfferDto } from './dto/update-offer.dto';
@@ -25,6 +25,18 @@ function typeFields(type: string, dto: { percentValue?: number; flatAmount?: num
 export class OffersService {
   constructor(private prisma: PrismaService) {}
 
+  /** Parses an optional ISO date string (or null to clear) into a Date
+   * or null, throwing on anything that doesn't parse. */
+  private parseOptionalDate(value: string | null | undefined, field: string): Date | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) {
+      throw new BadRequestException(`${field} is not a valid date.`);
+    }
+    return d;
+  }
+
   async create(organizationId: string, dto: CreateOfferDto) {
     return this.prisma.offer.create({
       data: {
@@ -32,6 +44,8 @@ export class OffersService {
         name: dto.name,
         type: dto.type,
         isActive: dto.isActive ?? true,
+        startDate: this.parseOptionalDate(dto.startDate, 'Start date') ?? null,
+        endDate: this.parseOptionalDate(dto.endDate, 'End date') ?? null,
         ...typeFields(dto.type, dto),
       },
     });
@@ -55,6 +69,8 @@ export class OffersService {
   async update(organizationId: string, id: string, dto: UpdateOfferDto) {
     const offer = await this.findOne(organizationId, id);
     const type = dto.type ?? offer.type;
+    const startDate = this.parseOptionalDate(dto.startDate, 'Start date');
+    const endDate = this.parseOptionalDate(dto.endDate, 'End date');
 
     return this.prisma.offer.update({
       where: { id },
@@ -62,6 +78,8 @@ export class OffersService {
         ...(dto.name !== undefined ? { name: dto.name } : {}),
         ...(dto.type !== undefined ? { type: dto.type } : {}),
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(startDate !== undefined ? { startDate } : {}),
+        ...(endDate !== undefined ? { endDate } : {}),
         // Only re-derive the type-specific fields when the type or one
         // of the value fields actually changed, so a plain isActive
         // toggle (the common case) doesn't accidentally wipe them.

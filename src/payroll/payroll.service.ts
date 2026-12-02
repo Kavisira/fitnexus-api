@@ -13,6 +13,7 @@ const MONTH_NAMES = [
 interface ComponentSnapshotRow {
   name: string;
   type: 'EARNING' | 'DEDUCTION';
+  mode: 'PERCENT' | 'FLAT';
   percent: number;
   amount: number;
 }
@@ -66,8 +67,9 @@ export class PayrollService {
       const snapshot: ComponentSnapshotRow[] = employee.salaryComponents.map((c) => ({
         name: c.name,
         type: c.type,
+        mode: c.mode,
         percent: Number(c.percent),
-        amount: (basicPay * Number(c.percent)) / 100,
+        amount: c.mode === 'FLAT' ? Number(c.amount ?? 0) : (basicPay * Number(c.percent)) / 100,
       }));
       const earnings = snapshot.filter((c) => c.type === 'EARNING').reduce((sum, c) => sum + c.amount, 0);
       const deductions = snapshot.filter((c) => c.type === 'DEDUCTION').reduce((sum, c) => sum + c.amount, 0);
