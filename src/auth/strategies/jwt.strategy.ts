@@ -96,6 +96,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       branchId: payload.branchId ?? null,
       employeeId: payload.employeeId ?? null,
       isSubscriptionExpired,
+      sid: payload.sid,
     };
   }
 }

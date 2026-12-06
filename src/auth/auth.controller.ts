@@ -66,6 +66,17 @@ export class AuthController {
     return this.authService.getMe(user.userId);
   }
 
+  // Silent "keep working" renewal — see session-keepalive.service.ts
+  // on the frontend and AuthService.refreshToken's doc comment. Called
+  // in the background while the user is actively using the app and
+  // their token is getting close to its 30-minute expiry, so an active
+  // session never actually hits that wall.
+  @Post('refresh')
+  @UseGuards(JwtAuthGuard)
+  refresh(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.refreshToken(user);
+  }
+
   // Clears this login's currentSessionId so the token being discarded
   // right now can't be reused later and isn't mistaken for a "signed
   // in elsewhere" kickout if this same device logs back in (see
