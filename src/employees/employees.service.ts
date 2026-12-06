@@ -97,8 +97,57 @@ export class EmployeesService {
     throw new ConflictException('Could not generate a unique username — please try again.');
   }
 
+  /** A phone number must be unique per branch (two employees at the
+   * same branch sharing a login-generating number would collide the
+   * moment either one gets a login, and make attendance/payroll lookup
+   * by phone ambiguous) but the SAME number is fine for employees at
+   * DIFFERENT branches of the same org — e.g. family members on one
+   * phone who each work at a different location. Counts every
+   * employee regardless of status (ACTIVE/INACTIVE/...), so an old
+   * terminated employee's number still blocks reuse in that branch
+   * rather than silently freeing up — same spirit as keeping their
+   * historical payroll/attendance records intact elsewhere.
+   * `excludeEmployeeId` lets update() check without tripping over the
+   * employee's own existing row. */
+  private async assertPhoneAvailableInBranch(
+    organizationId: string,
+    branchId: string,
+    phone: string,
+    excludeEmployeeId?: string,
+  ): Promise<void> {
+    const existing = await this.prisma.employee.findFirst({
+      where: {
+        organizationId,
+        branchId,
+        phone,
+        ...(excludeEmployeeId ? { id: { not: excludeEmployeeId } } : {}),
+      },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new ConflictException('An employee with this phone number already exists in this branch.');
+    }
+  }
+
+  /** Defense-in-depth behind the Date of Birth picker's own
+   * nzDisabledDate (employee-form-modal.component.ts) — a direct API
+   * call (or a future client) could still send a future date, so the
+   * server is the one place this is actually enforced. Allows today
+   * itself, same as the picker. */
+  private assertNotFutureDate(value: string, label: string): void {
+    const endOfToday = new Date();
+    endOfToday.setHours(23, 59, 59, 999);
+    if (new Date(value).getTime() > endOfToday.getTime()) {
+      throw new BadRequestException(`${label} cannot be in the future.`);
+    }
+  }
+
   async create(organizationId: string, dto: CreateEmployeeDto) {
     await this.assertBranchInOrg(organizationId, dto.branchId);
+    await this.assertPhoneAvailableInBranch(organizationId, dto.branchId, dto.phone);
+    if (dto.dateOfBirth) {
+      this.assertNotFutureDate(dto.dateOfBirth, 'Date of birth');
+    }
 
     // Employee records are plan-gated the same way branches/members
     // already are (see BranchesService.create, MembersService.create)
@@ -120,34 +169,51 @@ export class EmployeesService {
     const role = dto.role ?? 'OTHER';
     await this.ensureJobTitle(organizationId, role);
 
-    const employee = await this.prisma.employee.create({
-      data: {
-        organizationId,
-        branchId: dto.branchId,
-        name: dto.name,
-        phone: dto.phone,
-        email: dto.email,
-        photoUrl: dto.photoUrl,
-        role,
-        joinDate: new Date(dto.joinDate),
-        dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : undefined,
-        basicPay: dto.basicPay,
-        // New employees start with an empty salary structure (no
-        // role/branch template — see the SalaryComponent model comment)
-        // unless the caller already sent a list (e.g. CSV import never
-        // does, but a future "copy" convenience could).
-        salaryComponents: dto.components
-          ? { createMany: { data: dto.components.map((c) => this.toSalaryComponentData(c)) } }
-          : undefined,
-      },
-      include: { branch: { select: BRANCH_SELECT }, salaryComponents: true },
+    // Employee insert and (optional) login creation happen in one
+    // transaction — see createLoginForEmployeeTx's doc comment for why:
+    // without this, a phone number that collides with an existing
+    // User.phone would fail only the login half, while the Employee
+    // row underneath it had already been committed and silently stuck
+    // around with no login, surfacing to the admin as "duplicate phone"
+    // error that didn't actually stop anything from being saved.
+    const { employee, login } = await this.prisma.$transaction(async (tx) => {
+      const employee = await tx.employee.create({
+        data: {
+          organizationId,
+          branchId: dto.branchId,
+          name: dto.name,
+          phone: dto.phone,
+          email: dto.email,
+          photoUrl: dto.photoUrl,
+          role,
+          joinDate: new Date(dto.joinDate),
+          dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : undefined,
+          basicPay: dto.basicPay,
+          // New employees start with an empty salary structure (no
+          // role/branch template — see the SalaryComponent model comment)
+          // unless the caller already sent a list (e.g. CSV import never
+          // does, but a future "copy" convenience could). Checked for
+          // length, not just presence: the Employees form always sends
+          // `components: []` (never omits the field) when nothing was
+          // added, and Prisma's nested `createMany` rejects an empty
+          // `data` array — this used to surface as a hard error on
+          // every single employee creation with no salary components,
+          // even though "no components" is a perfectly normal case.
+          salaryComponents: dto.components && dto.components.length > 0
+            ? { createMany: { data: dto.components.map((c) => this.toSalaryComponentData(c)) } }
+            : undefined,
+        },
+        include: { branch: { select: BRANCH_SELECT }, salaryComponents: true },
+      });
+
+      if (!dto.createLogin) {
+        return { employee, login: null };
+      }
+
+      const login = await this.createLoginForEmployeeTx(tx, organizationId, employee.id);
+      return { employee, login };
     });
 
-    if (!dto.createLogin) {
-      return { employee, login: null };
-    }
-
-    const login = await this.createLoginForEmployee(organizationId, employee.id);
     return { employee, login };
   }
 
@@ -212,8 +278,22 @@ export class EmployeesService {
    * the User row, and returns the plaintext credentials once so the
    * caller can show them to the admin — they're never retrievable again
    * after this (only the bcrypt hash is stored). */
+  /** Standalone entry point (the Employees screen's "create login for
+   * an existing employee" action) — wraps the tx-aware core in its own
+   * single-statement transaction so a duplicate-phone failure here
+   * can't leave anything half-applied either, even though there's only
+   * one write involved today. */
   async createLoginForEmployee(organizationId: string, employeeId: string) {
-    const employee = await this.prisma.employee.findFirst({
+    return this.prisma.$transaction((tx) => this.createLoginForEmployeeTx(tx, organizationId, employeeId));
+  }
+
+  /** The actual login-creation logic, parameterized on a Prisma client
+   * so create() can run it inside the SAME transaction as the
+   * employee insert that precedes it — see create()'s comment. Takes
+   * `tx` rather than always using `this.prisma` so both callers share
+   * one implementation instead of create() duplicating this. */
+  private async createLoginForEmployeeTx(tx: Prisma.TransactionClient, organizationId: string, employeeId: string) {
+    const employee = await tx.employee.findFirst({
       where: { id: employeeId, organizationId },
       include: { user: true, organization: { select: { name: true } } },
     });
@@ -242,7 +322,7 @@ export class EmployeesService {
     await this.rolesService.ensureSeeded(organizationId);
 
     try {
-      await this.prisma.user.create({
+      await tx.user.create({
         data: {
           organizationId,
           employeeId: employee.id,
@@ -361,6 +441,22 @@ export class EmployeesService {
       await this.assertBranchInOrg(organizationId, dto.branchId);
     }
 
+    if (dto.dateOfBirth) {
+      this.assertNotFutureDate(dto.dateOfBirth, 'Date of birth');
+    }
+
+    // Re-check uniqueness whenever the phone or the branch is changing
+    // — either one can put this employee's number up against a
+    // different branch's existing roster. Uses the DTO's phone/branch
+    // when provided, otherwise the employee's current values, so e.g.
+    // moving branches alone (phone untouched) still gets checked
+    // against the destination branch's numbers.
+    const targetBranchId = dto.branchId ?? employee.branchId;
+    const targetPhone = dto.phone ?? employee.phone;
+    if (dto.phone !== undefined || (dto.branchId && dto.branchId !== employee.branchId)) {
+      await this.assertPhoneAvailableInBranch(organizationId, targetBranchId, targetPhone, employee.id);
+    }
+
     if (dto.role) {
       await this.ensureJobTitle(organizationId, dto.role);
     }
@@ -467,7 +563,14 @@ export class EmployeesService {
           dateOfBirth: dto.dateOfBirth === undefined ? undefined : dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
           photoUrl: dto.photoUrl,
           basicPay: dto.basicPay === undefined ? undefined : dto.basicPay,
-          salaryComponents: dto.components
+          // Same empty-array guard as create() above — an empty
+          // `components` array (the form's "nothing added" case) must
+          // behave like no components at all, not trip Prisma's nested
+          // createMany rejecting a zero-length data array. The
+          // deleteMany above still runs for dto.components (truthy
+          // empty array included) so clearing every component by
+          // saving with the list emptied out still works correctly.
+          salaryComponents: dto.components && dto.components.length > 0
             ? { createMany: { data: dto.components.map((c) => this.toSalaryComponentData(c)) } }
             : undefined,
         },

@@ -17,6 +17,7 @@ import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { VerifyResetOtpDto } from './dto/verify-reset-otp.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { encryptSecret } from '../employees/credentials-crypto.util';
+import { AuthenticatedUser } from './decorators/current-user.decorator';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SALT_ROUNDS = 10;
@@ -380,6 +381,44 @@ export class AuthService {
     const accessToken = this.jwt.sign(
       { sub: userId, email, organizationId, role, branchId, employeeId, sid: sessionId },
       { expiresIn },
+    );
+    return { accessToken };
+  }
+
+  /** Silently reissues a fresh 30-minute token for an already-valid
+   * session — the backend half of the "keep working" session-timeout
+   * warning (see session-keepalive.service.ts on the frontend). Reuses
+   * the SAME `sid` the caller's current token carries rather than
+   * minting a new one the way issueToken does at login: a login always
+   * invalidates every other device's token on purpose (one device at a
+   * time), but a refresh is just this same device/tab renewing its own
+   * session — if it minted a new sid here, the very next request from
+   * another tab of this same login (or a background tab mid-refresh)
+   * would come back "signed in on another device", which would be
+   * wrong. Deliberately always 30m regardless of how the original
+   * token was issued — "remember me" (30d) sessions never get close
+   * enough to expiry for the frontend's idle-timeout tracker to ever
+   * call this, so there's nothing to special-case here. */
+  async refreshToken(user: AuthenticatedUser) {
+    if (!user.sid) {
+      // A token minted before `sid` existed, or somehow missing it —
+      // JwtStrategy would already reject these as SESSION_REPLACED on
+      // every other request, so this is just the same rejection here
+      // for consistency rather than silently minting a working sid for
+      // an otherwise-already-invalid session.
+      throw new UnauthorizedException('Session is invalid — please log in again.');
+    }
+    const accessToken = this.jwt.sign(
+      {
+        sub: user.userId,
+        email: user.email,
+        organizationId: user.organizationId,
+        role: user.role,
+        branchId: user.branchId,
+        employeeId: user.employeeId,
+        sid: user.sid,
+      },
+      { expiresIn: '30m' },
     );
     return { accessToken };
   }

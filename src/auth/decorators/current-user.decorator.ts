@@ -13,6 +13,13 @@ export interface AuthenticatedUser {
   // for staff logins, same as branchId. Used to scope "my leads" to
   // both leads this user created AND leads assigned to them.
   employeeId: string | null;
+  // This token's own session id (see AuthService.issueToken /
+  // JwtStrategy.validate's "one device per login" check) — carried
+  // through so AuthService.refreshToken can reissue a token for the
+  // SAME session rather than minting a new one, which would otherwise
+  // silently kick out any other tab/device on this same login the
+  // moment one of them refreshes.
+  sid?: string;
 }
 
 /** Use inside a route guarded by JwtAuthGuard: `@CurrentUser() user: AuthenticatedUser`. */
