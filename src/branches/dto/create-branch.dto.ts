@@ -1,4 +1,4 @@
-import { IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 export class CreateBranchDto {
   // The branch's identifying field — a short single-line label for
@@ -52,7 +52,4 @@ export class CreateBranchDto {
   @IsBoolean()
   isMainBranch?: boolean;
 
-  @IsInt()
-  @Min(0)
-  memberCount!: number;
 }

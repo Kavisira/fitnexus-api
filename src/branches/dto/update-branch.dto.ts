@@ -1,4 +1,4 @@
-import { IsBoolean, IsEmail, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 // Written out explicitly (rather than @nestjs/mapped-types' PartialType)
 // to avoid adding a new dependency for one DTO — every field is simply
@@ -50,9 +50,4 @@ export class UpdateBranchDto {
   @IsOptional()
   @IsBoolean()
   isMainBranch?: boolean;
-
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  memberCount?: number;
 }
