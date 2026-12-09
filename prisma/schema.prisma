@@ -411,12 +411,6 @@ model Branch {
   // held it before, enforced in BranchesService, not at the DB level.
   isMainBranch Boolean @default(false)
 
-  // Manually entered for now (no Members module yet) — feeds the
-  // upcoming branch+member-based subscription pricing calculation.
-  // Mandatory at entry (validated in the DTO); no default here since
-  // every branch should have a deliberate value, not a silent 0.
-  memberCount Int
-
   leads             Lead[]
   employees         Employee[]
   staff             User[]

@@ -86,7 +86,6 @@ export class BranchesService {
         taxRatePercent: dto.taxRatePercent,
         defaultLanguage: dto.defaultLanguage ?? 'en',
         isMainBranch,
-        memberCount: dto.memberCount,
       },
     });
   }
