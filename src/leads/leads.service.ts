@@ -37,6 +37,51 @@ export class LeadsService {
     private notificationsService: NotificationsService,
   ) {}
 
+  /** Flips one specific lead to CONVERTED, auto-filling the comment and
+   * logging a timeline entry — used when we already know exactly which
+   * lead to convert (added a member directly from the lead, via
+   * MembersService.create's dto.leadId) so there's no need to ask staff
+   * to type a conversion comment by hand. A no-op if the lead is already
+   * Converted (idempotent — safe to call even if something else beat it
+   * to the punch), and silently does nothing if the lead doesn't belong
+   * to this organization rather than throwing, since this always runs
+   * as a side effect of member creation, not a request a user is
+   * waiting on directly. */
+  async convertLeadById(organizationId: string, leadId: string, note: string): Promise<void> {
+    const lead = await this.prisma.lead.findFirst({ where: { id: leadId, organizationId } });
+    if (!lead || lead.status === 'CONVERTED') {
+      return;
+    }
+    await this.prisma.lead.update({
+      where: { id: leadId },
+      data: { status: 'CONVERTED', concludeComment: note },
+    });
+    await this.prisma.leadActivity.create({ data: { leadId, note: `Marked as converted: ${note}` } });
+  }
+
+  /** Auto-converts every non-Converted lead (any status, Lost included —
+   * a late conversion still counts) in this organization that shares a
+   * phone number with a newly created member. Organization-wide, not
+   * branch-scoped — a lead followed up at one branch who joins at
+   * another should still count. Called after every member creation
+   * (primary and, for couple offers, the partner too) so a signup
+   * elsewhere in the funnel always closes the loop on its lead(s)
+   * without staff having to notice and convert it by hand. */
+  async autoConvertByPhone(organizationId: string, phone: string): Promise<void> {
+    const matches = await this.prisma.lead.findMany({
+      where: { organizationId, phone, status: { not: 'CONVERTED' } },
+      select: { id: true },
+    });
+    const note = 'Auto-converted: a member was created with this phone number.';
+    for (const match of matches) {
+      await this.prisma.lead.update({
+        where: { id: match.id },
+        data: { status: 'CONVERTED', concludeComment: note },
+      });
+      await this.prisma.leadActivity.create({ data: { leadId: match.id, note: `Marked as converted: ${note}` } });
+    }
+  }
+
   /** Confirms a branchId actually belongs to the caller's organization
    * before a lead is attached to it — same tenant-isolation pattern as
    * BranchesService.findOne, just inline since it's only needed here. */
