@@ -43,6 +43,16 @@ export class CreateMemberDto {
 
   @IsOptional() @IsString() source?: string;
 
+  // Present only when this member is being created directly from a
+  // Lead's "Add Member" action (see LeadsService.convertLeadById) —
+  // tells MembersService.create which lead to mark Converted
+  // unconditionally once the member is saved, regardless of whether
+  // staff edited the pre-filled name/phone along the way. Omitted for
+  // every other member-creation path (e.g. the plain Members page),
+  // where the phone-match pass (autoConvertByPhone) is what closes out
+  // any matching lead instead.
+  @IsOptional() @IsString() leadId?: string;
+
   @IsString() planId!: string;
   @IsOptional() @IsString() offerId?: string;
   @IsOptional() @IsString() assignedTrainerEmployeeId?: string;

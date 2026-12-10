@@ -10,6 +10,7 @@ import { S3Service } from '../uploads/s3.service';
 import { parseCsv, rowsToObjects } from '../common/csv.util';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { InvoicePdfService } from './invoice-pdf.service';
+import { LeadsService } from '../leads/leads.service';
 import { PtDuration } from '@prisma/client';
 
 // Safety cap on a single bulk-import file — protects against someone
@@ -132,6 +133,7 @@ export class MembersService {
     private whatsapp: WhatsappService,
     private config: ConfigService,
     private invoicePdfService: InvoicePdfService,
+    private leadsService: LeadsService,
   ) {}
 
   /** This member's persistent invoice-download token — its own table
@@ -627,6 +629,30 @@ export class MembersService {
           },
         });
       }
+    }
+
+    // Lead -> Member closes the loop here: a specific lead (when this
+    // member was created via the Lead "Add Member" action) always
+    // converts regardless of any edited name/phone, since we already
+    // know exactly which lead it came from. Separately, any OTHER lead
+    // in the org sharing the primary or new-partner phone auto-converts
+    // too — covers the plain Members-page creation path (no leadId at
+    // all) and any coincidental phone match. Best-effort: never fails
+    // member creation if a lead lookup/update hiccups.
+    try {
+      if (dto.leadId) {
+        await this.leadsService.convertLeadById(
+          organizationId,
+          dto.leadId,
+          'Converted: member created from this lead.',
+        );
+      }
+      await this.leadsService.autoConvertByPhone(organizationId, dto.phone);
+      if (dto.partnerNew?.phone) {
+        await this.leadsService.autoConvertByPhone(organizationId, dto.partnerNew.phone);
+      }
+    } catch (err) {
+      this.logger.error(`Failed to auto-convert lead(s) for member ${primary.id}: ${(err as Error).message}`);
     }
 
     return this.findOne(organizationId, primary.id);

@@ -9,5 +9,6 @@ import { RolesModule } from '../roles/roles.module';
   imports: [NotificationsModule, AuthModule, RolesModule],
   controllers: [LeadsController],
   providers: [LeadsService],
+  exports: [LeadsService],
 })
 export class LeadsModule {}
