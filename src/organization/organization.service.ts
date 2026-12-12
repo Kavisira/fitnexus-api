@@ -37,6 +37,7 @@ export class OrganizationService {
           email: true,
           phone: true,
           logoUrl: true,
+          memberAppEnabled: true,
           status: true,
           createdAt: true,
           subscriptionTier: true,
@@ -71,5 +72,23 @@ export class OrganizationService {
       data: { logoUrl: null },
       select: { id: true, name: true, logoUrl: true },
     });
+  }
+
+  /** Master switch for the member app. Turning it off ends every member
+   * session for this gym straight away, not just future sign-ins. */
+  async setMemberAppEnabled(user: AuthenticatedUser, enabled: boolean) {
+    requireOwner(user);
+    const org = await this.prisma.organization.update({
+      where: { id: user.organizationId },
+      data: { memberAppEnabled: enabled },
+      select: { id: true, name: true, memberAppEnabled: true },
+    });
+    if (!enabled) {
+      await this.prisma.memberSession.updateMany({
+        where: { revokedAt: null, member: { organizationId: user.organizationId } },
+        data: { revokedAt: new Date(), revokedReason: 'ACCESS_DISABLED' },
+      });
+    }
+    return org;
   }
 }

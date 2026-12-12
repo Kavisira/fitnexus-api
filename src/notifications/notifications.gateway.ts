@@ -30,7 +30,14 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
     }
 
     try {
-      const payload = this.jwtService.verify<JwtPayload>(token);
+      const payload = this.jwtService.verify<JwtPayload & { type?: string }>(token);
+      // Staff tokens only. A member-app token (type "member") also
+      // carries organizationId, but must never join the org room —
+      // staff notifications include lead names and phone numbers.
+      if (payload.type || !payload.organizationId) {
+        client.disconnect(true);
+        return;
+      }
       client.join(`org:${payload.organizationId}`);
     } catch {
       client.disconnect(true);

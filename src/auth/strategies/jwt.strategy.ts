@@ -17,6 +17,10 @@ interface JwtPayload {
   // AuthService.issueToken) — absent on any token minted before this
   // field existed, which validate() treats as a mismatch (see below).
   sid?: string;
+  // "member" on member-app tokens (MemberSessionService) and
+  // "platform-admin" on platform-portal tokens. Staff tokens never
+  // carry it.
+  type?: string;
 }
 
 @Injectable()
@@ -33,6 +37,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload) {
+    // Member-app tokens are signed with the same secret but must never
+    // reach staff routes (dashboard, members list, etc.) — they only
+    // work behind MemberAuthGuard. This is what keeps members away from
+    // staff-only data such as the dashboard OPS summary.
+    if (payload.type) {
+      throw new UnauthorizedException('Session is invalid — please log in again.');
+    }
+
     // Reject tokens minted before organizationId was added to the JWT
     // payload (or any otherwise malformed token) instead of letting
     // `request.user.organizationId` silently come back undefined —

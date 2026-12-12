@@ -291,6 +291,17 @@ export class WhatsappService {
    * WHATSAPP_TEMPLATE_OTP's doc comment for the interim-testing note;
    * this one has no hello_world equivalent since every template
    * needs its own approval regardless. */
+  /** Member app invite, sent from the member card's App access tab —
+   * requires an approved utility template (default name
+   * "member_app_invite") whose body is "Hi {{1}}, your {{2}} app is
+   * ready. Sign in at {{3}} with this mobile number — we'll send you a
+   * code here on WhatsApp." — {{1}} member name, {{2}} gym name, {{3}}
+   * the member app URL. */
+  async sendMemberAppInvite(phone: string, memberName: string, gymName: string, url: string): Promise<void> {
+    const template = this.config.get<string>('WHATSAPP_TEMPLATE_MEMBER_APP_INVITE') ?? 'member_app_invite';
+    await this.sendTemplate({ to: phone, template, params: [memberName, gymName, url] });
+  }
+
   async sendFormLink(phone: string, _memberName: string, formName: string, url: string): Promise<void> {
     const template = this.config.get<string>('WHATSAPP_TEMPLATE_FORM_LINK') ?? 'form_link_share';
     await this.sendTemplate({ to: phone, template, params: [formName, url] });

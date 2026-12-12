@@ -11,6 +11,7 @@ import { parseCsv, rowsToObjects } from '../common/csv.util';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { PtDuration } from '@prisma/client';
+import { memberPhoneKey } from '../common/phone.util';
 
 // Safety cap on a single bulk-import file — protects against someone
 // accidentally uploading a huge spreadsheet in one request; 1000 rows
@@ -433,6 +434,7 @@ export class MembersService {
         branchId: dto.branchId,
         name: dto.name,
         phone: dto.phone,
+        phoneKey: memberPhoneKey(dto.phone),
         email: dto.email,
         source: dto.source,
         planId: dto.planId,
@@ -571,6 +573,7 @@ export class MembersService {
             branchId: dto.branchId,
             name: dto.partnerNew.name,
             phone: dto.partnerNew.phone,
+            phoneKey: memberPhoneKey(dto.partnerNew.phone),
             email: dto.partnerNew.email,
             source: dto.source,
             planId: dto.planId,
@@ -755,12 +758,25 @@ export class MembersService {
     const outstandingBalance = Math.max(0, Math.round((totalPayable - priorPaid) * 100) / 100);
     const settling = dto.settleBalance === true && !member.isTrial && outstandingBalance > 0;
 
+    // A new mobile number means a different person may now own this
+    // membership's app login: unlink it from its MemberAccount and end
+    // its member-app sessions, so the old number can't keep using it.
+    const newPhoneKey = dto.phone !== undefined ? memberPhoneKey(dto.phone) : member.phoneKey;
+    const phoneChanged = dto.phone !== undefined && newPhoneKey !== member.phoneKey;
+    if (phoneChanged) {
+      await this.prisma.memberSession.updateMany({
+        where: { memberId: id, revokedAt: null },
+        data: { revokedAt: new Date(), revokedReason: 'PHONE_CHANGED' },
+      });
+    }
+
     const updated = await this.prisma.member.update({
       where: { id },
       data: {
         ...(dto.branchId !== undefined ? { branchId: dto.branchId } : {}),
         ...(dto.name !== undefined ? { name: dto.name } : {}),
-        ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
+        ...(dto.phone !== undefined ? { phone: dto.phone, phoneKey: newPhoneKey } : {}),
+        ...(phoneChanged ? { memberAccountId: null } : {}),
         ...(dto.email !== undefined ? { email: dto.email } : {}),
         ...(dto.source !== undefined ? { source: dto.source } : {}),
         ...(dto.planId !== undefined ? { planId: dto.planId } : {}),

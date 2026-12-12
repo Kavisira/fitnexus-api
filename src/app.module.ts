@@ -27,6 +27,7 @@ import { FitnessModule } from './fitness/fitness.module';
 import { BillingModule } from './billing/billing.module';
 import { SubscriptionGuard } from './billing/guards/subscription.guard';
 import { PlatformAdminModule } from './platform-admin/platform-admin.module';
+import { MemberAuthModule } from './member-auth/member-auth.module';
 
 @Module({
   imports: [
@@ -70,6 +71,7 @@ import { PlatformAdminModule } from './platform-admin/platform-admin.module';
     FitnessModule,
     BillingModule,
     PlatformAdminModule,
+    MemberAuthModule,
   ],
   providers: [
     // Applied globally so EVERY route (reads included, not just

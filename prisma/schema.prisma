@@ -240,6 +240,10 @@ model Organization {
   // just omit the logo block when it's unset.
   logoUrl String?
 
+  // Master switch for the member app (src/member-auth). Off by default:
+  // no member can sign in to this gym until the Owner turns it on.
+  memberAppEnabled Boolean @default(false)
+
   // NOT_ACTIVE until the owner verifies both email and phone OTPs
   // (see AuthService.verifyRegisterOtp); an admin can also flip this
   // to NOT_ACTIVE later to suspend an organization.
@@ -660,11 +664,125 @@ model Member {
   // MemberInvoiceAccess's doc comment).
   invoiceAccess  MemberInvoiceAccess?
 
+  // ---- Member app login (see src/member-auth) ----
+  // `phone` above is stored exactly as staff typed it, so it can't be
+  // matched reliably ("98400 12345" vs "+91 9840012345"). phoneKey is
+  // the canonical form from memberPhoneKey() in common/phone.util.ts,
+  // kept in sync by MembersService on every create/update — it's what
+  // member sign-in looks memberships up by.
+  phoneKey String?
+
+  // The person-level login this membership belongs to. Set the first
+  // time someone requests a sign-in code for this phone number; one
+  // MemberAccount can span memberships at several branches or gyms.
+  memberAccountId String?
+  memberAccount   MemberAccount? @relation(fields: [memberAccountId], references: [id], onDelete: SetNull)
+
+  // Gym-controlled, per membership: true blocks sign-in to THIS
+  // membership and ends its sessions (MemberAppAccessService.disable).
+  appAccessDisabled Boolean   @default(false)
+  // Last time front desk sent the WhatsApp app invite — shown on the
+  // member card's App access tab.
+  appInvitedAt      DateTime?
+
+  memberSessions MemberSession[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([organizationId, branchId])
+  @@index([phoneKey])
   @@map("members")
+}
+
+// One login per real person (per canonical phone number), covering
+// every Member row with that phoneKey across branches and gyms. Holds
+// no password: members sign in with a WhatsApp code (MemberOtp). Kept
+// deliberately separate from the staff User table so a member token
+// can never satisfy staff guards (JwtStrategy rejects typ "member").
+model MemberAccount {
+  id       String @id @default(cuid())
+  phoneKey String @unique
+
+  lastLoginAt DateTime?
+
+  members  Member[]
+  sessions MemberSession[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("member_accounts")
+}
+
+// One row per signed-in device. Unlike staff (one session per user,
+// see User.currentSessionId), members may stay signed in on several
+// devices at once — e.g. the installed PWA and a laptop browser. Each
+// session is scoped to ONE membership (memberId); switching gym
+// issues a new session.
+model MemberSession {
+  id              String        @id @default(cuid())
+  memberAccountId String
+  memberAccount   MemberAccount @relation(fields: [memberAccountId], references: [id], onDelete: Cascade)
+  memberId        String
+  member          Member        @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  // sha256 of the opaque refresh token handed to the client. Rotated
+  // on every refresh, so a stolen old token stops working.
+  refreshTokenHash String @unique
+
+  // "Keep me signed in": true = expiresAt slides forward 30 days on
+  // each refresh; false = a fixed 12-hour session.
+  rememberMe  Boolean @default(true)
+  deviceLabel String?
+  userAgent   String?
+
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime  @default(now())
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  // SIGNED_OUT | SIGNED_OUT_ELSEWHERE | SIGNED_OUT_BY_GYM |
+  // ACCESS_DISABLED | PHONE_CHANGED — returned to the client so the
+  // sign-in screen can say why the session ended.
+  revokedReason String?
+
+  @@index([memberAccountId])
+  @@index([memberId])
+  @@map("member_sessions")
+}
+
+// A sign-in code sent to a phone number. Keyed by phoneKey rather than
+// MemberAccount so nothing is created for numbers that aren't on file.
+// The code itself is never stored — only an HMAC of it.
+model MemberOtp {
+  id         String     @id @default(cuid())
+  phoneKey   String
+  channel    OtpChannel
+  codeHash   String
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  @@index([phoneKey, createdAt])
+  @@map("member_otps")
+}
+
+// Rate-limit / lockout counters for member sign-in, keyed by
+// "phone:<phoneKey>" or "ip:<address>". Applies to EVERY number,
+// registered or not, so the limits and the lock can't reveal whether a
+// number is on file. Stored in the database (not memory) because the
+// API runs on serverless instances that don't share memory.
+model MemberAuthThrottle {
+  key             String    @id
+  windowStart     DateTime  @default(now())
+  requestCount    Int       @default(0)
+  lastRequestAt   DateTime?
+  failedAttempts  Int       @default(0)
+  lockedUntil     DateTime?
+  helpRequestedAt DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  @@map("member_auth_throttles")
 }
 
 // One row per monthly (or whenever-recorded) check-in — weight and tape
@@ -1242,6 +1360,9 @@ enum NotificationType {
   // reminding someone to renew their membership at a gym whose
   // software doesn't work right now is pointless noise.
   SUBSCRIPTION_LOCKED
+  // A member tapped "Ask the front desk for help" on the member app's
+  // sign-in screen (MemberAuthService.helpRequest). Staff-facing only.
+  MEMBER_APP_HELP
 }
 
 enum NotificationSeverity {

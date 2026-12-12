@@ -22,6 +22,9 @@ const DEFAULT_CONFIG: Record<NotificationType, { enabled: boolean; severity: Not
   // "please renew" nudge for the hard-lockout policy, not an optional
   // extra an owner has to discover and turn on themselves.
   SUBSCRIPTION_LOCKED: { enabled: true, severity: 'URGENT' },
+  // On by default: a member is stuck at the sign-in screen and waiting
+  // on the front desk (see MemberAuthService.helpRequest).
+  MEMBER_APP_HELP: { enabled: true, severity: 'WARNING' },
 };
 
 export interface NotifyInput {
