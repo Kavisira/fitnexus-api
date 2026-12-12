@@ -83,8 +83,8 @@ export class AuthService {
     });
 
     const [emailOtp, phoneOtp] = await Promise.all([
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, dto.email),
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, dto.phone),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, dto.email),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, dto.phone),
     ]);
 
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.
@@ -146,8 +146,8 @@ export class AuthService {
     }
 
     const [emailOtp, phoneOtp] = await Promise.all([
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, user.email),
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, user.phone),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, user.email),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, user.phone),
     ]);
 
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.
@@ -206,7 +206,7 @@ export class AuthService {
     let code: string | undefined;
     if (user) {
       const channel = EMAIL_PATTERN.test(dto.identifier) ? OtpChannel.EMAIL : OtpChannel.PHONE;
-      code = await this.otp.issue(user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
+      code = await this.otp.issue(user.organizationId, user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
     }
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.
     // Remove this spread once a real SMS/email provider is integrated.
@@ -228,7 +228,7 @@ export class AuthService {
     let code: string | undefined;
     if (user) {
       const channel = EMAIL_PATTERN.test(dto.identifier) ? OtpChannel.EMAIL : OtpChannel.PHONE;
-      code = await this.otp.issue(user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
+      code = await this.otp.issue(user.organizationId, user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
     }
 
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.

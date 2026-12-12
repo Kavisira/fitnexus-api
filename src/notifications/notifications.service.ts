@@ -243,7 +243,7 @@ export class NotificationsService {
     // no sensible single recipient (see NotifyInput.recipient's
     // comment) simply never reaches this far down.
     if (config.whatsappEnabled && input.recipient?.phone) {
-      void this.whatsapp.sendNotification(input.recipient.phone, input.title, input.message);
+      void this.whatsapp.sendNotification(organizationId, input.recipient.phone, input.title, input.message);
     }
     if (config.emailEnabled && input.recipient?.email) {
       void this.email.sendNotification(input.recipient.email, input.title, input.message);

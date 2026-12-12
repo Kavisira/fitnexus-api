@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Res, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
 import { Screen } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionGuard } from '../auth/guards/permission.guard';
@@ -10,6 +11,7 @@ import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { CreateEmployeeActivityDto } from './dto/create-employee-activity.dto';
 import { ParseEmployeesCsvDto, CommitEmployeesImportDto } from './dto/import-employees.dto';
 import { CreateJobTitleDto } from './dto/create-job-title.dto';
+import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
 
 @Controller('employees')
 @UseGuards(JwtAuthGuard, PermissionGuard)
@@ -64,6 +66,61 @@ export class EmployeesController {
   @RequirePermission(Screen.EMPLOYEES, 'write')
   update(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string, @Body() dto: UpdateEmployeeDto) {
     return this.employeesService.update(user.organizationId, id, dto);
+  }
+
+  // Government ID documents (PAN/Aadhar/Driving Licence/Voter ID/
+  // Passport) — see EmployeesService's doc comments for why these never
+  // get a plain public URL like photos do. Registered before the plain
+  // ':id' delete below so Nest doesn't need any special ordering care
+  // (these are all nested under ':id/documents', a distinct prefix).
+  @Get(':id/documents')
+  @RequirePermission(Screen.EMPLOYEES, 'read')
+  listDocuments(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.employeesService.listDocuments(user.organizationId, id);
+  }
+
+  @Post(':id/documents')
+  @RequirePermission(Screen.EMPLOYEES, 'write')
+  uploadDocument(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() dto: UploadEmployeeDocumentDto,
+  ) {
+    return this.employeesService.uploadDocument(user.organizationId, id, dto);
+  }
+
+  // Streams the file through this authenticated endpoint rather than
+  // ever handing the client a bucket URL — same JwtAuthGuard+
+  // PermissionGuard as every other employee route, so only someone
+  // logged into this organization with Employees read access can ever
+  // fetch the bytes. inline Content-Disposition lets the browser
+  // preview images/PDFs directly; the frontend can still trigger a
+  // save-as via its own <a download> on the blob it gets back.
+  @Get(':id/documents/:documentId/file')
+  @RequirePermission(Screen.EMPLOYEES, 'read')
+  async getDocumentFile(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('documentId') documentId: string,
+    @Res() res: Response,
+  ) {
+    const { buffer, mimeType, fileName } = await this.employeesService.getDocumentFile(user.organizationId, id, documentId);
+    res.set({
+      'Content-Type': mimeType,
+      'Content-Disposition': `inline; filename="${fileName.replace(/"/g, '')}"`,
+      'Content-Length': buffer.length,
+    });
+    res.send(buffer);
+  }
+
+  @Delete(':id/documents/:documentId')
+  @RequirePermission(Screen.EMPLOYEES, 'write')
+  removeDocument(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('documentId') documentId: string,
+  ) {
+    return this.employeesService.removeDocument(user.organizationId, id, documentId);
   }
 
   @Delete(':id')

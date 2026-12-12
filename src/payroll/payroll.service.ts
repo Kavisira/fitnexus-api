@@ -119,7 +119,7 @@ export class PayrollService {
       // notice — WhatsappService fails soft, and a slow/failed send
       // must never stall or fail a payroll run for the rest of the
       // org's employees.
-      void this.whatsapp.sendPayslipReady(employee.phone, employee.name, `${MONTH_NAMES[month - 1]} ${year}`);
+      void this.whatsapp.sendPayslipReady(organizationId, employee.phone, employee.name, `${MONTH_NAMES[month - 1]} ${year}`);
     }
 
     return { generated: results.length, results };

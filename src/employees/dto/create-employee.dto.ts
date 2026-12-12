@@ -29,6 +29,14 @@ export class CreateEmployeeDto {
   @MaxLength(60)
   role?: string;
 
+  // Free-text, purely descriptive — never drives permissions/login
+  // eligibility (role above does that); just shown alongside the
+  // employee's name wherever they're displayed.
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  designation?: string;
+
   @IsString()
   joinDate!: string;
 

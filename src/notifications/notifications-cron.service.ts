@@ -117,7 +117,7 @@ export class NotificationsCronService {
       const message = `Reminder: ${member.name} has an outstanding balance of ${currency} ${balance.toFixed(2)} for their FitNexus membership.`;
 
       if (member.notifyMemberOnPaymentDue && member.phone) {
-        void this.whatsapp.sendNotification(member.phone, 'Payment reminder', message);
+        void this.whatsapp.sendNotification(member.organizationId, member.phone, 'Payment reminder', message);
       }
       if (member.notifyGymOnPaymentDue) {
         const owner = await this.prisma.user.findFirst({
@@ -125,7 +125,7 @@ export class NotificationsCronService {
           select: { phone: true },
         });
         if (owner?.phone) {
-          void this.whatsapp.sendNotification(owner.phone, 'Payment reminder', message);
+          void this.whatsapp.sendNotification(member.organizationId, owner.phone, 'Payment reminder', message);
         }
       }
     }

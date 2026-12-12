@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { PrismaService } from '../prisma/prisma.service';
 
 interface SendTemplateOptions {
   /** Destination phone number. Accepts any of the formats employees/
@@ -64,12 +65,10 @@ export class WhatsappService {
    * future template is approved under a different one. */
   private readonly defaultLanguage: string;
 
-  /** Meta's pre-approved, parameter-free template available on every
-   * WhatsApp Business account with zero setup — used as a stand-in
-   * while a real template awaits Meta business verification/approval. */
-  private static readonly DEFAULT_TEST_TEMPLATE = 'hello_world';
-
-  constructor(private config: ConfigService) {
+  constructor(
+    private config: ConfigService,
+    private prisma: PrismaService,
+  ) {
     this.accessToken = this.config.get<string>('WHATSAPP_ACCESS_TOKEN')?.trim() || undefined;
     this.phoneNumberId = this.config.get<string>('WHATSAPP_PHONE_NUMBER_ID')?.trim() || undefined;
     this.apiVersion = this.config.get<string>('WHATSAPP_API_VERSION')?.trim() || 'v21.0';
@@ -91,6 +90,26 @@ export class WhatsappService {
     const digits = raw.replace(/\D/g, '');
     if (digits.length === 10) return `91${digits}`;
     return digits.replace(/^0+/, '');
+  }
+
+  /** Looks up the gym's display name so every outbound template can
+   * open with "<Gym Name>: ..." — each approved template now carries
+   * this as its FIRST body parameter ({{1}}), with the template's
+   * original placeholders shifted down one slot (see each method's own
+   * doc comment for that template's exact new wording). Falls back to
+   * "FitNexus" (never throws) so a lookup hiccup degrades to the old
+   * generic wording instead of breaking the send. */
+  private async getOrgName(organizationId: string): Promise<string> {
+    try {
+      const org = await this.prisma.organization.findUnique({
+        where: { id: organizationId },
+        select: { name: true },
+      });
+      return org?.name ?? 'FitNexus';
+    } catch (err) {
+      this.logger.warn(`Could not look up organization name for ${organizationId}: ${(err as Error).message}`);
+      return 'FitNexus';
+    }
   }
 
   async sendTemplate(options: SendTemplateOptions): Promise<void> {
@@ -176,42 +195,23 @@ export class WhatsappService {
   }
 
   /** OTP delivery — replaces SMS for the PHONE channel (see
-   * OtpService.issue). Requires an approved "otp_code" Authentication
-   * template in Meta Business Manager with a single {{1}} body
-   * placeholder plus a COPY_CODE button; override the template name
-   * via WHATSAPP_TEMPLATE_OTP if yours is named differently.
-   *
-   * Interim mode: until your own "otp_code" template is approved
-   * (requires Meta business document verification, not yet
-   * submitted), WHATSAPP_TEMPLATE_OTP can point at Meta's built-in
-   * "hello_world" test template instead, so the integration can be
-   * exercised end-to-end today. hello_world has no {{1}} placeholder
-   * and no button, so the OTP code is NOT actually delivered via
-   * WhatsApp in that mode — it's a connectivity/wiring test only.
-   * The OTP itself still goes out over whichever channel actually
-   * carries it (email, or the OTP_DEBUG_EXPOSE dev flag). Swap the
-   * env var to your real template name once it's approved and this
-   * starts sending the real code automatically — no code change
-   * needed. */
-  async sendOtp(phone: string, code: string): Promise<void> {
-    const template = this.config.get<string>('WHATSAPP_TEMPLATE_OTP') ?? 'otp_code';
-    if (template === WhatsappService.DEFAULT_TEST_TEMPLATE) {
-      // hello_world has no {{1}} placeholder, so it can't actually
-      // carry the OTP code — this is a connectivity/wiring test only
-      // until a real, approved "otp_code" Authentication template is
-      // in place (see this method's class-level doc comment). It now
-      // goes to the real logging-in user's own phone like every other
-      // WhatsApp send, rather than a hardcoded test number.
-      //
-      // hello_world is Meta's own built-in template and is approved
-      // under "English (US)" (en_US) specifically, unlike our other
-      // templates (plain "English"/en, see defaultLanguage) — must be
-      // overridden here or this send 404s with error 132001 same as
-      // the leave_decision mismatch did.
-      await this.sendTemplate({ to: phone, template, language: 'en_US' });
-      return;
-    }
-    await this.sendTemplate({ to: phone, template, params: [code], buttonCode: code });
+   * OtpService.issue). No dedicated "otp_code" Authentication
+   * template is used any more (per the explicit decision to route
+   * every OTP through the already-approved general_notification
+   * template instead of maintaining/approving a separate one) — this
+   * is now just a thin wrapper over sendNotification with OTP-specific
+   * wording, so it shares that template's exact approved shape
+   * ("Hello, You have received a new update from {{1}}. ... {{2}} ...").
+   * No COPY_CODE button here (general_notification has none) — the
+   * code is plain text inside the message body; the person taps/holds
+   * to copy it like any other WhatsApp text. */
+  async sendOtp(organizationId: string, phone: string, code: string): Promise<void> {
+    await this.sendNotification(
+      organizationId,
+      phone,
+      'Verification code',
+      `Your verification code is ${code}. It is valid for a few minutes — please do not share it with anyone.`,
+    );
   }
 
   /** Leave request decided — requires an approved template (default
@@ -226,6 +226,7 @@ export class WhatsappService {
    * just not in this message. employeeName/note stay as parameters
    * here so callers don't need to change, they're just unused now. */
   async sendLeaveDecision(
+    organizationId: string,
     phone: string,
     _employeeName: string,
     leaveTypeLabel: string,
@@ -233,10 +234,13 @@ export class WhatsappService {
     _note?: string,
   ): Promise<void> {
     const template = this.config.get<string>('WHATSAPP_TEMPLATE_LEAVE_DECISION') ?? 'leave_decision';
+    const orgName = await this.getOrgName(organizationId);
+    // New template wording: "{{1}}: Your {{2}} leave request has been
+    // {{3}} by admin." — {{1}} gym name, {{2}}/{{3}} unchanged from before.
     await this.sendTemplate({
       to: phone,
       template,
-      params: [leaveTypeLabel, approved ? 'Approved' : 'Rejected'],
+      params: [orgName, leaveTypeLabel, approved ? 'Approved' : 'Rejected'],
     });
   }
 
@@ -250,9 +254,13 @@ export class WhatsappService {
    * callers don't need to change, it's just unused now. This app
    * never sends the PDF itself over WhatsApp (see the payroll
    * module's PDF download endpoints), only the notification. */
-  async sendPayslipReady(phone: string, _employeeName: string, periodLabel: string): Promise<void> {
+  async sendPayslipReady(organizationId: string, phone: string, _employeeName: string, periodLabel: string): Promise<void> {
     const template = this.config.get<string>('WHATSAPP_TEMPLATE_PAYSLIP_READY') ?? 'payslip_ready';
-    await this.sendTemplate({ to: phone, template, params: [periodLabel] });
+    const orgName = await this.getOrgName(organizationId);
+    // New template wording: "{{1}}: Your payslip for {{2}} month is
+    // ready. Open the app to download it." — {{1}} gym name, {{2}}
+    // unchanged from before.
+    await this.sendTemplate({ to: phone, template, params: [orgName, periodLabel] });
   }
 
   /** Generic notification delivery — one shared template for every
@@ -273,9 +281,13 @@ export class WhatsappService {
    * entirely rather than just unused — it's not passed to
    * sendTemplate at all. `title` stays as a parameter here so callers
    * don't need to change, it's just unused now. */
-  async sendNotification(phone: string, _title: string, message: string): Promise<void> {
+  async sendNotification(organizationId: string, phone: string, _title: string, message: string): Promise<void> {
     const template = this.config.get<string>('WHATSAPP_TEMPLATE_GENERIC') ?? 'general_notification';
-    await this.sendTemplate({ to: phone, template, params: [message] });
+    const orgName = await this.getOrgName(organizationId);
+    // New template wording: "{{1}} update: {{2}} Please check the app
+    // for more details." — {{1}} gym name (replaces the old hardcoded
+    // "FitNexus"), {{2}} unchanged from before.
+    await this.sendTemplate({ to: phone, template, params: [orgName, message] });
   }
 
   /** A public form link (review/feedback form) just generated for a
@@ -288,11 +300,12 @@ export class WhatsappService {
    * to that member's own phone. memberName stays as a parameter here
    * so callers don't need to change, it's just unused now. Same
    * approval dependency as every other template here — see
-   * WHATSAPP_TEMPLATE_OTP's doc comment for the interim-testing note;
-   * this one has no hello_world equivalent since every template
-   * needs its own approval regardless. */
+   * every template needs its own Meta approval. */
   async sendFormLink(phone: string, _memberName: string, formName: string, url: string): Promise<void> {
     const template = this.config.get<string>('WHATSAPP_TEMPLATE_FORM_LINK') ?? 'form_link_share';
+    // Approved template wording: "A new form "{{1}}" has been shared
+    // with you. Open this link to respond: {{2}}. Thank you." — no
+    // gym-name placeholder in this one, unchanged from before.
     await this.sendTemplate({ to: phone, template, params: [formName, url] });
   }
 
@@ -339,7 +352,7 @@ export class WhatsappService {
    * (Document header, body "Hi {{1}}, here is your payment invoice for
    * FitNexus. Thank you!"). Override the template name via
    * WHATSAPP_TEMPLATE_INVOICE_PDF if yours differs. */
-  async sendInvoicePdf(phone: string, memberName: string, pdfBuffer: Buffer, filename: string): Promise<void> {
+  async sendInvoicePdf(organizationId: string, phone: string, memberName: string, pdfBuffer: Buffer, filename: string): Promise<void> {
     const template = this.config.get<string>('WHATSAPP_TEMPLATE_INVOICE_PDF') ?? 'payment_invoice_pdf';
     if (!this.accessToken || !this.phoneNumberId) {
       this.logger.log(`[WhatsApp skipped — not configured] would send "${template}" (PDF) to ${phone}`);
@@ -350,10 +363,14 @@ export class WhatsappService {
       this.logger.error(`Skipping invoice PDF WhatsApp send to ${phone} — media upload failed`);
       return;
     }
+    const orgName = await this.getOrgName(organizationId);
+    // Approved template wording: "Hi {{1}}, here is your payment
+    // invoice for {{2}}. Thank you!" — {{1}} member name (unchanged
+    // from before), {{2}} gym name. Document header is unaffected.
     await this.sendTemplate({
       to: phone,
       template,
-      params: [memberName],
+      params: [memberName, orgName],
       headerDocument: { id: mediaId, filename },
     });
   }

@@ -875,7 +875,13 @@ model Employee {
   // permission role, anything else (including custom titles and Other)
   // falls back to the generic STAFF role.
   role   String           @default("OTHER")
-  status EmploymentStatus @default(ACTIVE)
+  // Free-text, purely descriptive — unlike role above, this never
+  // drives permissions or login eligibility, it's just shown alongside
+  // the employee's name/role wherever they're displayed (e.g. role
+  // "Trainer", designation "Senior Personal Trainer"). Optional since
+  // most orgs will be fine with role alone.
+  designation String?
+  status      EmploymentStatus @default(ACTIVE)
 
   joinDate    DateTime
   // Feeds the (currently inert) BIRTHDAY_EMPLOYEE notification type once
@@ -890,6 +896,7 @@ model Employee {
   updatedAt DateTime @updatedAt
 
   activities EmployeeActivity[]
+  documents  EmployeeDocument[]
 
   // Set once a login is created for this employee (via the "Create
   // login" checkbox on creation, or the retroactive action for older
@@ -923,6 +930,41 @@ model Employee {
 
   @@index([organizationId, branchId])
   @@map("employees")
+}
+
+enum EmployeeDocumentType {
+  PAN
+  AADHAR
+  DRIVING_LICENCE
+  VOTER_ID
+  PASSPORT
+}
+
+// Government ID scans (PAN/Aadhar/Driving Licence/Voter ID/Passport) —
+// one per type per employee (the unique constraint below is what
+// enforces "can't add the same type twice"; re-uploading a type the
+// frontend already shows as "Replace" instead of "Add", which just
+// updates this same row's fileKey/fileName/mimeType in place).
+//
+// fileKey is an S3/Supabase Storage object key under
+// employee-documents/<employeeId>/..., never a public URL — unlike
+// member photos/org logos, these are sensitive enough that they're
+// only ever served through EmployeesController's authenticated
+// download endpoint (backend fetches the object with its own
+// credentials and streams it through), not a plain public link. See
+// S3Service.uploadEmployeeDocument/getObjectBuffer.
+model EmployeeDocument {
+  id         String               @id @default(cuid())
+  employeeId String
+  employee   Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type       EmployeeDocumentType
+  fileKey    String
+  fileName   String
+  mimeType   String
+  uploadedAt DateTime             @default(now())
+
+  @@unique([employeeId, type])
+  @@map("employee_documents")
 }
 
 enum SalaryComponentType {
