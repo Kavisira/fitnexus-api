@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { randomUUID, createHmac } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CashfreeService } from './cashfree.service';
+import { EmailService } from '../email/email.service';
 import {
   BILLING_CYCLE_PERIOD_DAYS,
   SELF_SERVE_TIER_ORDER,
@@ -40,7 +41,29 @@ export class BillingService {
     private prisma: PrismaService,
     private cashfree: CashfreeService,
     private config: ConfigService,
+    private email: EmailService,
   ) {}
+
+  /** Looks up the org's name and OWNER email for the three billing
+   * emails below — best-effort and fail-soft like every other
+   * notification channel in this app: a lookup or send failure here
+   * is only logged, never allowed to break the actual billing
+   * operation (webhook processing, activation) it's attached to. */
+  private async notifyOwnerByEmail(
+    organizationId: string,
+    send: (email: string, orgName: string) => Promise<void>,
+  ): Promise<void> {
+    try {
+      const [org, owner] = await Promise.all([
+        this.prisma.organization.findUnique({ where: { id: organizationId }, select: { name: true } }),
+        this.prisma.user.findFirst({ where: { organizationId, role: 'OWNER' }, select: { email: true } }),
+      ]);
+      if (!owner?.email || !org?.name) return;
+      await send(owner.email, org.name);
+    } catch (err) {
+      this.logger.error(`Failed to send billing email for org ${organizationId}`, err instanceof Error ? err.stack : undefined);
+    }
+  }
 
   /** The caps/features this org actually has right now — whatever its
    * selected tier grants, TRIALING or paid alike. A trial is scoped to
@@ -646,6 +669,12 @@ export class BillingService {
         description: `Payment successful — now on ${tier ?? 'an upgraded plan'} (${billingCycleLabel(billingCycle)}), valid until ${currentPeriodEnd.toDateString()}.`,
         rawPayload,
       });
+
+      void this.notifyOwnerByEmail(organizationId, (ownerEmail, orgName) =>
+        this.email.sendSubscriptionPaymentSuccess(
+          ownerEmail, orgName, tier ?? 'FitNexus', billingCycleLabel(billingCycle), amountInr, currentPeriodEnd,
+        ),
+      );
     }
   }
 
@@ -684,6 +713,13 @@ export class BillingService {
       description: `Renewal payment successful — valid until ${currentPeriodEnd.toDateString()}.`,
       rawPayload,
     });
+
+    void this.notifyOwnerByEmail(organizationId, (ownerEmail, orgName) =>
+      this.email.sendSubscriptionPaymentSuccess(
+        ownerEmail, orgName, prior?.subscriptionTier ?? 'FitNexus',
+        billingCycleLabel(prior?.billingCycle ?? 'MONTHLY'), amountInr, currentPeriodEnd,
+      ),
+    );
   }
 
   /** A charge/mandate failure — unlike activation, this is ALWAYS
@@ -708,6 +744,10 @@ export class BillingService {
       description,
       rawPayload,
     });
+
+    void this.notifyOwnerByEmail(organizationId, (ownerEmail, orgName) =>
+      this.email.sendSubscriptionPaymentFailed(ownerEmail, orgName, description),
+    );
   }
 
   /** Best-effort extraction of a human-readable reason out of

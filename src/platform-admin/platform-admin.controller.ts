@@ -3,10 +3,14 @@ import { PlatformAdminService } from './platform-admin.service';
 import { PlatformAdminLoginDto } from './dto/platform-admin-login.dto';
 import { CreatePlatformExpenseDto, UpdatePlatformExpenseDto } from './dto/platform-expense.dto';
 import { PlatformAdminJwtGuard } from './guards/platform-admin-jwt.guard';
+import { NotificationsCronService } from '../notifications/notifications-cron.service';
 
 @Controller('platform-admin')
 export class PlatformAdminController {
-  constructor(private platformAdminService: PlatformAdminService) {}
+  constructor(
+    private platformAdminService: PlatformAdminService,
+    private notificationsCron: NotificationsCronService,
+  ) {}
 
   // Public — this IS the login endpoint. No SubscriptionGuard impact:
   // the issued token carries no organizationId, so the global
@@ -15,6 +19,28 @@ export class PlatformAdminController {
   @HttpCode(HttpStatus.OK)
   login(@Body() dto: PlatformAdminLoginDto) {
     return this.platformAdminService.login(dto);
+  }
+
+  // Manual test-only trigger for the daily reminder crons — lets a
+  // platform admin fire SUBSCRIPTION_LOCKED/TRIAL_ENDING right now
+  // instead of waiting for the next EVERY_DAY_AT_10AM tick. Runs the
+  // exact same code path the schedule would, across every matching
+  // org, so this is safe to call repeatedly (every call still respects
+  // each org's own NotificationConfig).
+  @UseGuards(PlatformAdminJwtGuard)
+  @Post('notifications/run/subscription-locked')
+  @HttpCode(HttpStatus.OK)
+  async runSubscriptionLockedReminder() {
+    await this.notificationsCron.checkSubscriptionLockedReminder();
+    return { ok: true };
+  }
+
+  @UseGuards(PlatformAdminJwtGuard)
+  @Post('notifications/run/trial-ending')
+  @HttpCode(HttpStatus.OK)
+  async runTrialEndingReminder() {
+    await this.notificationsCron.checkTrialEndingReminder();
+    return { ok: true };
   }
 
   @UseGuards(PlatformAdminJwtGuard)

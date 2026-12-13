@@ -1306,6 +1306,12 @@ enum NotificationType {
   // reminding someone to renew their membership at a gym whose
   // software doesn't work right now is pointless noise.
   SUBSCRIPTION_LOCKED
+  // One-time-per-day nudge to the org OWNER while the organization is
+  // still TRIALING and its trial end date is a few days away or less
+  // — distinct from SUBSCRIPTION_LOCKED, which only fires AFTER the
+  // trial/paid period has actually run out. See
+  // NotificationsCronService.checkTrialEndingReminder.
+  TRIAL_ENDING
 }
 
 enum NotificationSeverity {

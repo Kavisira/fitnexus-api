@@ -5,6 +5,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PlatformAdminController } from './platform-admin.controller';
 import { PlatformAdminService } from './platform-admin.service';
 import { PlatformAdminJwtStrategy } from './strategies/platform-admin-jwt.strategy';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 // Deliberately does NOT import AuthModule or anything tenant-scoped —
 // this module's only shared dependency is PrismaModule (global).
@@ -19,6 +20,10 @@ import { PlatformAdminJwtStrategy } from './strategies/platform-admin-jwt.strate
 @Module({
   imports: [
     PassportModule,
+    // Only for NotificationsCronService — lets a platform admin manually
+    // fire a daily reminder cron on demand (testing a just-changed
+    // config/template without waiting for the next scheduled tick).
+    NotificationsModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

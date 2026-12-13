@@ -560,4 +560,61 @@ export class NotificationsCronService {
       });
     }
   }
+
+  /**
+   * Once a day — a heads-up nudge to the org OWNER while they're still
+   * TRIALING and their trial end date is TRIAL_ENDING_WARN_DAYS or
+   * fewer away (but not yet actually expired — that's
+   * checkSubscriptionLockedReminder's job, which takes over the moment
+   * this org crosses into lockout). Deduped per calendar day via
+   * groupKey, same pattern as every other daily reminder here, so a
+   * missed/retried run never double-sends. An org that upgrades mid-
+   * trial simply stops matching the TRIALING filter on the next run,
+   * no separate "cancel the reminder" step needed.
+   */
+  @Cron(CronExpression.EVERY_DAY_AT_10AM)
+  async checkTrialEndingReminder(): Promise<void> {
+    const TRIAL_ENDING_WARN_DAYS = 3;
+    const dateKey = new Date().toISOString().slice(0, 10);
+    const warnBy = new Date(Date.now() + TRIAL_ENDING_WARN_DAYS * 24 * 60 * 60 * 1000);
+
+    const trialing = await this.prisma.organization.findMany({
+      where: {
+        subscriptionStatus: 'TRIALING',
+        currentPeriodEnd: { not: null, gt: new Date(), lte: warnBy },
+      },
+      select: { id: true, currentPeriodEnd: true },
+    });
+    if (!trialing.length) return;
+
+    for (const { id: organizationId, currentPeriodEnd } of trialing) {
+      let config;
+      try {
+        const configs = await this.notificationsService.listConfigs(organizationId);
+        config = configs.find((c) => c.type === 'TRIAL_ENDING');
+      } catch (err) {
+        this.logger.error(`Failed to load notification config for org ${organizationId}`, err as Error);
+        continue;
+      }
+      if (!config?.enabled) continue;
+
+      const owner = await this.prisma.user.findFirst({
+        where: { organizationId, role: 'OWNER' },
+        select: { phone: true, email: true, name: true },
+      });
+      if (!owner) continue;
+
+      const daysLeft = Math.max(0, Math.ceil(((currentPeriodEnd as Date).getTime() - Date.now()) / (24 * 60 * 60 * 1000)));
+      const dayWord = daysLeft === 1 ? 'day' : 'days';
+      const endLabel = (currentPeriodEnd as Date).toDateString();
+
+      await this.notificationsService.notify(organizationId, {
+        type: 'TRIAL_ENDING',
+        title: 'Trial ending soon',
+        message: `Your FitNexus free trial ends in ${daysLeft} ${dayWord} (${endLabel}). Pick a plan to keep your gym's team from losing access.`,
+        groupKey: `trial-ending:${organizationId}:${dateKey}`,
+        recipient: { phone: owner.phone, email: owner.email, name: owner.name },
+      });
+    }
+  }
 }

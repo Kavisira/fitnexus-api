@@ -1,16 +1,22 @@
 import { Injectable } from '@nestjs/common';
 import { Screen, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { ALL_SCREENS, STAFF_ROLES } from './roles.constants';
+import { ALL_SCREENS, DEFAULT_ROLE_PERMISSIONS, DEFAULT_SCREEN_ACCESS, STAFF_ROLES } from './roles.constants';
 
 @Injectable()
 export class RolesService {
   constructor(private prisma: PrismaService) {}
 
-  /** Every (role, screen) row this org should have, seeded true/true —
-   * called lazily (not just at org creation) so an org created before
-   * this feature shipped still gets a full matrix the first time it's
-   * read or a staff login is created. Existing rows are left untouched. */
+  /** Every (role, screen) row this org should have, seeded from
+   * DEFAULT_ROLE_PERMISSIONS (see roles.constants.ts) rather than a
+   * blanket true/true — a brand-new org starts each role restricted to
+   * what that job actually needs, not wide open. Called lazily (not
+   * just at org creation) so an org created before this feature
+   * shipped still gets a full matrix the first time it's read or a
+   * staff login is created. Existing rows are left untouched — this
+   * only fills in rows that don't exist yet, so an Owner's prior
+   * customization (or, for an org seeded before this change, its old
+   * true/true defaults) is never overwritten. */
   async ensureSeeded(organizationId: string): Promise<void> {
     const existing = await this.prisma.rolePermission.findMany({
       where: { organizationId },
@@ -18,11 +24,13 @@ export class RolesService {
     });
     const existingKeys = new Set(existing.map((r) => `${r.role}:${r.screen}`));
 
-    const missing: { organizationId: string; role: UserRole; screen: Screen }[] = [];
+    const missing: { organizationId: string; role: UserRole; screen: Screen; canRead: boolean; canWrite: boolean }[] = [];
     for (const role of STAFF_ROLES) {
+      const defaults = DEFAULT_ROLE_PERMISSIONS[role] ?? {};
       for (const screen of ALL_SCREENS) {
         if (!existingKeys.has(`${role}:${screen}`)) {
-          missing.push({ organizationId, role, screen });
+          const access = defaults[screen] ?? DEFAULT_SCREEN_ACCESS;
+          missing.push({ organizationId, role, screen, canRead: access.canRead, canWrite: access.canWrite });
         }
       }
     }
