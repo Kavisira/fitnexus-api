@@ -244,11 +244,11 @@ export class MembersService {
    * defaulting to unchecked — per the explicit business rule, the
    * invoice always goes to the member, full or partial payment, no
    * opt-in needed.) */
-  private sendPaymentInvoiceMessage(member: { phone: string; name: string }, pdfBuffer: Buffer, filename: string): void {
+  private sendPaymentInvoiceMessage(member: { organizationId: string; phone: string; name: string }, pdfBuffer: Buffer, filename: string): void {
     this.logger.log(`[INVOICE DEBUG] sendPaymentInvoiceMessage called, memberPhone=${member.phone}`);
     if (member.phone) {
       this.logger.log(`[INVOICE DEBUG] sending PDF invoice to member ${member.phone}`);
-      void this.whatsapp.sendInvoicePdf(member.phone, member.name, pdfBuffer, filename);
+      void this.whatsapp.sendInvoicePdf(member.organizationId, member.phone, member.name, pdfBuffer, filename);
     }
   }
 

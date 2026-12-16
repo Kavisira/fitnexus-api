@@ -40,6 +40,6 @@ import { EmailModule } from '../email/email.module';
   providers: [NotificationsService, NotificationsGateway, NotificationsCronService],
   // Exported so other modules (LeadsModule now, more later) can inject
   // NotificationsService and call notify() directly.
-  exports: [NotificationsService],
+  exports: [NotificationsService, NotificationsCronService],
 })
 export class NotificationsModule {}

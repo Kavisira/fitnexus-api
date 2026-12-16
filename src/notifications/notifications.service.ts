@@ -11,7 +11,10 @@ import { EmailService } from '../email/email.service';
 // today (leads) is on; the not-yet-wired types (birthday/expiry) are
 // off so they don't silently "activate" the moment Employees/Members
 // ship, until someone deliberately turns them on.
-const DEFAULT_CONFIG: Record<NotificationType, { enabled: boolean; severity: NotificationSeverity }> = {
+const DEFAULT_CONFIG: Record<
+  NotificationType,
+  { enabled: boolean; severity: NotificationSeverity; emailEnabled?: boolean }
+> = {
   LEAD_OVERDUE: { enabled: true, severity: 'URGENT' },
   LEAD_ASSIGNED: { enabled: true, severity: 'INFO' },
   BIRTHDAY_EMPLOYEE: { enabled: false, severity: 'INFO' },
@@ -20,8 +23,16 @@ const DEFAULT_CONFIG: Record<NotificationType, { enabled: boolean; severity: Not
   PT_EXPIRY: { enabled: false, severity: 'WARNING' },
   // On by default (unlike the opt-in types above) — this is the core
   // "please renew" nudge for the hard-lockout policy, not an optional
-  // extra an owner has to discover and turn on themselves.
-  SUBSCRIPTION_LOCKED: { enabled: true, severity: 'URGENT' },
+  // extra an owner has to discover and turn on themselves. emailEnabled
+  // defaults ON too (unlike every other type, which stays email-off
+  // until the owner opts in) — a locked-out org missing its in-app
+  // bell entirely is exactly when email needs to reach them.
+  SUBSCRIPTION_LOCKED: { enabled: true, severity: 'URGENT', emailEnabled: true },
+  // Same reasoning as SUBSCRIPTION_LOCKED — a trial running out is
+  // exactly the kind of thing an owner shouldn't have to discover by
+  // stumbling onto the Configuration screen first, so both enabled
+  // and emailEnabled default on.
+  TRIAL_ENDING: { enabled: true, severity: 'WARNING', emailEnabled: true },
 };
 
 export interface NotifyInput {
@@ -243,10 +254,21 @@ export class NotificationsService {
     // no sensible single recipient (see NotifyInput.recipient's
     // comment) simply never reaches this far down.
     if (config.whatsappEnabled && input.recipient?.phone) {
-      void this.whatsapp.sendNotification(input.recipient.phone, input.title, input.message);
+      void this.whatsapp.sendNotification(organizationId, input.recipient.phone, input.title, input.message);
     }
     if (config.emailEnabled && input.recipient?.email) {
-      void this.email.sendNotification(input.recipient.email, input.title, input.message);
+      // SUBSCRIPTION_LOCKED/TRIAL_ENDING get the branded billing
+      // template (clickable banner, see EmailService.sendBillingAlert)
+      // since they're financial/account-status mail, same as every
+      // other billing email — everything else stays the plain
+      // sendNotification() text so a future type that turns its email
+      // channel on doesn't unexpectedly inherit that branding.
+      const isBillingType = input.type === 'SUBSCRIPTION_LOCKED' || input.type === 'TRIAL_ENDING';
+      if (isBillingType) {
+        void this.email.sendBillingAlert(input.recipient.email, input.title, input.message);
+      } else {
+        void this.email.sendNotification(input.recipient.email, input.title, input.message);
+      }
     }
 
     return notification;

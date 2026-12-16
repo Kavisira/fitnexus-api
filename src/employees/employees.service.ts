@@ -12,6 +12,8 @@ import { SalaryComponentDto } from './dto/salary-component.dto';
 import { buildBaseUsername, passwordFromPhone, withSuffix } from './employee-login.util';
 import { decryptSecret, encryptSecret } from './credentials-crypto.util';
 import { parseCsv, rowsToObjects } from '../common/csv.util';
+import { S3Service } from '../uploads/s3.service';
+import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
 
 const IMPORT_ROW_CAP = 1000;
 const STATUSES = ['ACTIVE', 'INACTIVE'];
@@ -55,7 +57,78 @@ export class EmployeesService {
     private rolesService: RolesService,
     private config: ConfigService,
     private billingService: BillingService,
+    private s3: S3Service,
   ) {}
+
+  /** Confirms an employee belongs to this org before any document
+   * operation touches it — same NotFoundException-on-mismatch pattern
+   * used everywhere else in this service. */
+  private async assertEmployeeInOrg(organizationId: string, employeeId: string) {
+    const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, organizationId } });
+    if (!employee) {
+      throw new NotFoundException('Employee not found.');
+    }
+    return employee;
+  }
+
+  async listDocuments(organizationId: string, employeeId: string) {
+    await this.assertEmployeeInOrg(organizationId, employeeId);
+    return this.prisma.employeeDocument.findMany({
+      where: { employeeId },
+      select: { id: true, type: true, fileName: true, mimeType: true, uploadedAt: true },
+      orderBy: { uploadedAt: 'asc' },
+    });
+  }
+
+  /** Uploads a document for this employee — if one of this type already
+   * exists it's replaced (old S3 object deleted best-effort, same row
+   * updated in place) rather than creating a second row, since the
+   * unique (employeeId, type) constraint means there can only ever be
+   * one. */
+  async uploadDocument(organizationId: string, employeeId: string, dto: UploadEmployeeDocumentDto) {
+    await this.assertEmployeeInOrg(organizationId, employeeId);
+
+    const existing = await this.prisma.employeeDocument.findUnique({
+      where: { employeeId_type: { employeeId, type: dto.type } },
+    });
+
+    const { key, mimeType } = await this.s3.uploadEmployeeDocument(employeeId, dto.fileDataUrl);
+
+    const saved = await this.prisma.employeeDocument.upsert({
+      where: { employeeId_type: { employeeId, type: dto.type } },
+      create: { employeeId, type: dto.type, fileKey: key, fileName: dto.fileName, mimeType },
+      update: { fileKey: key, fileName: dto.fileName, mimeType },
+      select: { id: true, type: true, fileName: true, mimeType: true, uploadedAt: true },
+    });
+
+    if (existing) {
+      await this.s3.deleteObject(existing.fileKey);
+    }
+    return saved;
+  }
+
+  /** Streams a document's raw bytes back for EmployeesController's
+   * download/view endpoint — the backend fetches with its own S3
+   * credentials, so the client never sees (or needs) a bucket URL. */
+  async getDocumentFile(organizationId: string, employeeId: string, documentId: string) {
+    await this.assertEmployeeInOrg(organizationId, employeeId);
+    const doc = await this.prisma.employeeDocument.findFirst({ where: { id: documentId, employeeId } });
+    if (!doc) {
+      throw new NotFoundException('Document not found.');
+    }
+    const { buffer } = await this.s3.getObjectBuffer(doc.fileKey);
+    return { buffer, mimeType: doc.mimeType, fileName: doc.fileName };
+  }
+
+  async removeDocument(organizationId: string, employeeId: string, documentId: string): Promise<void> {
+    await this.assertEmployeeInOrg(organizationId, employeeId);
+    const doc = await this.prisma.employeeDocument.findFirst({ where: { id: documentId, employeeId } });
+    if (!doc) {
+      throw new NotFoundException('Document not found.');
+    }
+    await this.prisma.employeeDocument.delete({ where: { id: documentId } });
+    await this.s3.deleteObject(doc.fileKey);
+  }
 
   /** Same fallback chain as JwtStrategy — reuses JWT_SECRET rather than
    * requiring a brand-new env var, since this is dev-friendly and the
@@ -186,6 +259,7 @@ export class EmployeesService {
           email: dto.email,
           photoUrl: dto.photoUrl,
           role,
+          designation: dto.designation,
           joinDate: new Date(dto.joinDate),
           dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : undefined,
           basicPay: dto.basicPay,
@@ -558,6 +632,7 @@ export class EmployeesService {
           email: dto.email,
           branchId: dto.branchId,
           role: dto.role,
+          designation: dto.designation,
           status: dto.status,
           joinDate: dto.joinDate ? new Date(dto.joinDate) : undefined,
           dateOfBirth: dto.dateOfBirth === undefined ? undefined : dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,

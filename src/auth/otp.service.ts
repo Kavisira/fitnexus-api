@@ -40,7 +40,7 @@ export class OtpService {
    * logged/returned/stored anywhere else in production.
    * TODO: EMAIL still has no real provider (Resend/SendGrid) — see
    * the free-deployment plan doc for recommended free-tier options. */
-  async issue(userId: string, purpose: OtpPurpose, channel: OtpChannel, destination: string): Promise<string> {
+  async issue(organizationId: string, userId: string, purpose: OtpPurpose, channel: OtpChannel, destination: string): Promise<string> {
     const code = String(Math.floor(100000 + Math.random() * 900000));
     const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
 
@@ -52,7 +52,7 @@ export class OtpService {
       // Fire-and-forget from this method's point of view — sendOtp
       // itself never throws (see WhatsappService's fail-soft design),
       // so a delivery problem can't block OTP issuance.
-      await this.whatsapp.sendOtp(destination, code);
+      await this.whatsapp.sendOtp(organizationId, destination, code);
     } else {
       // Same fail-soft contract as WhatsappService — see EmailService.
       await this.email.sendOtp(destination, code);

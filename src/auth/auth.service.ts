@@ -17,6 +17,7 @@ import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { VerifyResetOtpDto } from './dto/verify-reset-otp.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { encryptSecret } from '../employees/credentials-crypto.util';
+import { EmailService } from '../email/email.service';
 import { AuthenticatedUser } from './decorators/current-user.decorator';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -30,6 +31,7 @@ export class AuthService {
     private jwt: JwtService,
     private config: ConfigService,
     private billingService: BillingService,
+    private email: EmailService,
   ) {}
 
   /** Same key the owner's "view staff credentials" screen decrypts
@@ -83,8 +85,8 @@ export class AuthService {
     });
 
     const [emailOtp, phoneOtp] = await Promise.all([
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, dto.email),
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, dto.phone),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, dto.email),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, dto.phone),
     ]);
 
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.
@@ -118,7 +120,7 @@ export class AuthService {
     // expiry check.
     const trialEndsAt = new Date(Date.now() + TRIAL_DAYS * 24 * 60 * 60 * 1000);
 
-    await this.prisma.$transaction([
+    const [, organization] = await this.prisma.$transaction([
       this.prisma.user.update({
         where: { id: user.id },
         data: { emailVerifiedAt: new Date(), phoneVerifiedAt: new Date() },
@@ -128,6 +130,13 @@ export class AuthService {
         data: { status: 'ACTIVE', subscriptionStatus: 'TRIALING', trialEndsAt, currentPeriodEnd: trialEndsAt },
       }),
     ]);
+
+    // Fire-and-forget, same fail-soft contract as every other
+    // EmailService call site — a delivery hiccup must never block
+    // registration completing. This is genuinely once-ever per org:
+    // verifyRegisterOtp only reaches here after BOTH OTPs check out,
+    // so an abandoned/never-verified signup never triggers it.
+    void this.email.sendWelcomeEmail(user.email, user.name, organization.name);
 
     return await this.issueToken(user.id, user.email, user.organizationId, user.role, user.branchId, user.employeeId);
   }
@@ -146,8 +155,8 @@ export class AuthService {
     }
 
     const [emailOtp, phoneOtp] = await Promise.all([
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, user.email),
-      this.otp.issue(user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, user.phone),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.EMAIL, user.email),
+      this.otp.issue(user.organizationId, user.id, OtpPurpose.SIGNUP, OtpChannel.PHONE, user.phone),
     ]);
 
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.
@@ -206,7 +215,7 @@ export class AuthService {
     let code: string | undefined;
     if (user) {
       const channel = EMAIL_PATTERN.test(dto.identifier) ? OtpChannel.EMAIL : OtpChannel.PHONE;
-      code = await this.otp.issue(user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
+      code = await this.otp.issue(user.organizationId, user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
     }
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.
     // Remove this spread once a real SMS/email provider is integrated.
@@ -228,7 +237,7 @@ export class AuthService {
     let code: string | undefined;
     if (user) {
       const channel = EMAIL_PATTERN.test(dto.identifier) ? OtpChannel.EMAIL : OtpChannel.PHONE;
-      code = await this.otp.issue(user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
+      code = await this.otp.issue(user.organizationId, user.id, OtpPurpose.PASSWORD_RESET, channel, dto.identifier);
     }
 
     // TEMPORARY, TESTING-ONLY — see OTP_DEBUG_EXPOSE in otp.service.ts.

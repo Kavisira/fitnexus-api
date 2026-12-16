@@ -1,6 +1,6 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { randomUUID } from 'crypto';
 
 /**
@@ -97,6 +97,70 @@ export class S3Service {
    * logo re-saved as JPEG would gain a white background. */
   async uploadOrgLogo(organizationId: string, dataUrl: string): Promise<string> {
     return this.uploadDataUrlUnder(`org-logos/${organizationId}`, dataUrl);
+  }
+
+  /** Decodes a `data:image/...;base64,...` or `data:application/pdf;
+   * base64,...` data URL and uploads it under
+   * `employee-documents/<employeeId>/<uuid>.<ext>`. Unlike every other
+   * upload in this service, the result is NOT a public URL — it's the
+   * bare object key, since these are government ID scans served only
+   * through EmployeesController's authenticated download endpoint
+   * (see getObjectBuffer), never a direct public link. Returns the key
+   * and the resolved mimeType so the caller can store both on
+   * EmployeeDocument without re-deriving them. */
+  async uploadEmployeeDocument(employeeId: string, dataUrl: string): Promise<{ key: string; mimeType: string }> {
+    if (!this.client || !this.bucket) {
+      throw new ServiceUnavailableException(
+        'File storage isn\'t configured yet — set the AWS_S3_*/Supabase Storage environment variables on the server.',
+      );
+    }
+
+    const match = /^data:(image\/(?:jpeg|png|jpg|webp)|application\/pdf);base64,(.+)$/.exec(dataUrl);
+    if (!match) {
+      throw new ServiceUnavailableException('Uploaded file must be a JPG, PNG, or PDF.');
+    }
+    const [, mimeType, base64] = match;
+    const extension = mimeType === 'application/pdf' ? 'pdf' : mimeType.split('/')[1].replace('jpeg', 'jpg');
+    const buffer = Buffer.from(base64, 'base64');
+
+    const key = `employee-documents/${employeeId}/${randomUUID()}.${extension}`;
+    await this.client.send(
+      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: buffer, ContentType: mimeType }),
+    );
+    return { key, mimeType };
+  }
+
+  /** Fetches an object by key for EmployeesController's authenticated
+   * download/view endpoint to stream back — never exposed as a direct
+   * bucket URL to the client. */
+  async getObjectBuffer(key: string): Promise<{ buffer: Buffer; contentType?: string }> {
+    if (!this.client || !this.bucket) {
+      throw new ServiceUnavailableException(
+        'File storage isn\'t configured yet — set the AWS_S3_*/Supabase Storage environment variables on the server.',
+      );
+    }
+    const result = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
+    const chunks: Buffer[] = [];
+    const body = result.Body as unknown as AsyncIterable<Uint8Array>;
+    for await (const chunk of body) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return { buffer: Buffer.concat(chunks), contentType: result.ContentType };
+  }
+
+  /** Best-effort delete — used when replacing a document with a new
+   * upload, or removing one outright. Never throws: a failed cleanup of
+   * the old object shouldn't block saving the new one, it just leaves a
+   * harmless orphaned file in the bucket. */
+  async deleteObject(key: string): Promise<void> {
+    if (!this.client || !this.bucket) {
+      return;
+    }
+    try {
+      await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+    } catch (err) {
+      this.logger.warn(`Failed to delete S3 object ${key}: ${(err as Error).message}`);
+    }
   }
 
   private async uploadDataUrlUnder(prefix: string, dataUrl: string): Promise<string> {

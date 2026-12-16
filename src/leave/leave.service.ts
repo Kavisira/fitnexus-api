@@ -204,7 +204,7 @@ export class LeaveService {
           decisionNote: dto.decisionNote,
           decidedAt: new Date(),
         },
-        include: { employee: { select: { name: true, phone: true } } },
+        include: { employee: { select: { name: true, phone: true, organizationId: true } } },
       });
     }).then((decided) => {
       // Outside the transaction on purpose — this is a notification,
@@ -213,6 +213,7 @@ export class LeaveService {
       // failed send can't hold the DB transaction open or roll back a
       // decision that already succeeded.
       void this.whatsapp.sendLeaveDecision(
+        decided.employee.organizationId,
         decided.employee.phone,
         decided.employee.name,
         this.leaveTypeLabel(decided.leaveType),
