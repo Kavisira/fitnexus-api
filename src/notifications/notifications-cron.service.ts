@@ -522,9 +522,12 @@ export class NotificationsCronService {
    * Gated by the SUBSCRIPTION_LOCKED config same as every other type
    * (on by default — see DEFAULT_CONFIG in notifications.service.ts)
    * so an org can still turn it off if they genuinely want to, even
-   * though the app itself stays locked either way.
+   * though the app itself stays locked either way. Pinned explicitly
+   * to midnight IST (Asia/Kolkata) rather than EVERY_DAY_AT_10AM/server
+   * local time — this schedule should mean the same wall-clock moment
+   * regardless of what timezone the Render instance itself runs in.
    */
-  @Cron(CronExpression.EVERY_DAY_AT_10AM)
+  @Cron('0 0 * * *', { timeZone: 'Asia/Kolkata' })
   async checkSubscriptionLockedReminder(): Promise<void> {
     const dateKey = new Date().toISOString().slice(0, 10);
 
@@ -570,9 +573,11 @@ export class NotificationsCronService {
    * groupKey, same pattern as every other daily reminder here, so a
    * missed/retried run never double-sends. An org that upgrades mid-
    * trial simply stops matching the TRIALING filter on the next run,
-   * no separate "cancel the reminder" step needed.
+   * no separate "cancel the reminder" step needed. Same midnight-IST
+   * pinning as checkSubscriptionLockedReminder above, for the same
+   * reason.
    */
-  @Cron(CronExpression.EVERY_DAY_AT_10AM)
+  @Cron('0 0 * * *', { timeZone: 'Asia/Kolkata' })
   async checkTrialEndingReminder(): Promise<void> {
     const TRIAL_ENDING_WARN_DAYS = 3;
     const dateKey = new Date().toISOString().slice(0, 10);

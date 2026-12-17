@@ -6,6 +6,7 @@ import { BillingService } from '../billing/billing.service';
 import { CreateMemberDto } from './dto/create-member.dto';
 import { UpdateMemberDto } from './dto/update-member.dto';
 import { CreateMetricEntryDto } from './dto/create-metric-entry.dto';
+import { RenewMemberDto } from './dto/renew-member.dto';
 import { S3Service } from '../uploads/s3.service';
 import { parseCsv, rowsToObjects } from '../common/csv.util';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
@@ -939,6 +940,98 @@ export class MembersService {
       } catch (err) {
         this.logger.error(`Failed to record/send settlement invoice for member ${id}: ${(err as Error).message}`);
       }
+    }
+
+    return updated;
+  }
+
+  /** A dedicated renewal transaction — distinct from update() on
+   * purpose. Before this, the only way to extend an expired/ending
+   * member was to edit them and manually re-pick the plan with
+   * today's start date, which silently overwrote startDate/endDate/
+   * price in place with no distinct payment record for the new
+   * period and no explicit "this is a renewal" action anywhere in the
+   * app. This always: starts the new period from startDate (default
+   * today), recomputes endDate/price from the plan (+ offer) exactly
+   * like create()/update() do, reactivates an INACTIVE member, and
+   * records the payment as its own MemberPayment ledger line (tagged
+   * "Renewal") rather than folding it into amountPaid silently. */
+  async renew(organizationId: string, id: string, dto: RenewMemberDto) {
+    const member = await this.findExistingMember(organizationId, id);
+
+    const planId = dto.planId ?? member.planId;
+    if (!planId) {
+      throw new BadRequestException('A member must have a plan to renew.');
+    }
+    const plan = await this.assertPlanInBranch(organizationId, member.branchId, planId);
+    this.assertWithinDateWindow(plan, 'plan');
+
+    const offerId = dto.offerId !== undefined ? dto.offerId : member.offerId ?? undefined;
+    const offer = offerId ? await this.assertOfferInOrg(organizationId, offerId) : null;
+    if (offer) this.assertWithinDateWindow(offer, 'offer');
+
+    const startDate = dto.startDate ? new Date(dto.startDate) : new Date();
+    const extraMonths = offer?.type === 'EXTRA_DURATION' ? offer.extraMonths ?? 0 : 0;
+    const endDate = addMonths(startDate, durationMonths(plan.duration) + extraMonths);
+    const price = offer?.type === 'COUPLE' ? Number(member.price) : this.priceForPrimary(Number(plan.price), offer);
+
+    // PT, if the member already has it, simply carries forward
+    // unchanged for the new period — renewing membership doesn't
+    // touch a separate PT package, which has its own duration/pricing
+    // and isn't part of what's being renewed here.
+    const ptTotal = Number(member.ptTotal ?? 0);
+    const totalPayable = price + ptTotal;
+    const amountPaid = Math.min(Math.max(0, dto.amountPaid), totalPayable);
+    const paymentFollowUpDate = amountPaid >= totalPayable ? null : member.paymentFollowUpDate;
+
+    const updated = await this.prisma.member.update({
+      where: { id },
+      data: {
+        planId,
+        ...(dto.offerId !== undefined ? { offerId: dto.offerId } : {}),
+        startDate,
+        endDate,
+        price,
+        amountPaid,
+        paymentFollowUpDate,
+        status: 'ACTIVE',
+        ...(dto.paymentMode ? { paymentMode: dto.paymentMode } : {}),
+      },
+      include: MEMBER_INCLUDE,
+    });
+
+    // Same fail-soft, never-block-the-renewal reasoning as the
+    // settling-balance invoice block in update() above.
+    try {
+      await this.prisma.memberPayment.create({
+        data: { memberId: id, amount: amountPaid, note: 'Renewal' },
+      });
+      const payments = await this.prisma.memberPayment.findMany({ where: { memberId: id }, orderBy: { paidAt: 'asc' } });
+      const branch = await this.prisma.branch.findUnique({ where: { id: updated.branchId }, select: { currency: true } });
+      const message = this.buildInvoiceMessage(
+        updated.name,
+        branch?.currency ?? 'INR',
+        price,
+        ptTotal,
+        updated.ptDuration,
+        payments.map((p) => ({ amount: Number(p.amount), paidAt: p.paidAt, note: p.note })),
+      );
+      const pdfBuffer = await (async () => {
+        try {
+          const organization = await this.organizationForPdf(updated.organizationId);
+          return await this.invoicePdfService.render(updated, payments, organization);
+        } catch (err) {
+          this.logger.error(`Failed to render renewal invoice PDF for member ${id}: ${(err as Error).message}`);
+          return undefined;
+        }
+      })();
+      if (pdfBuffer) {
+        const filename = `Invoice-${updated.name.replace(/[^a-zA-Z0-9]+/g, '-')}.pdf`;
+        this.sendPaymentInvoiceMessage(updated, pdfBuffer, filename);
+      }
+      this.logger.log(`[RENEWAL] member ${id} renewed: plan=${planId}, amountPaid=${amountPaid}, message="${message}"`);
+    } catch (err) {
+      this.logger.error(`Failed to record/send renewal invoice for member ${id}: ${(err as Error).message}`);
     }
 
     return updated;

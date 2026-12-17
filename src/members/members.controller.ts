@@ -10,6 +10,7 @@ import { InvoicePdfService } from './invoice-pdf.service';
 import { CreateMemberDto } from './dto/create-member.dto';
 import { UpdateMemberDto } from './dto/update-member.dto';
 import { CreateMetricEntryDto } from './dto/create-metric-entry.dto';
+import { RenewMemberDto } from './dto/renew-member.dto';
 import { ParseMembersCsvDto, CommitMembersImportDto } from './dto/import-members.dto';
 
 @Controller('members')
@@ -72,6 +73,14 @@ export class MembersController {
   @RequirePermission(Screen.MEMBERS, 'write')
   remove(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
     return this.membersService.remove(user.organizationId, id);
+  }
+
+  // Dedicated renewal action — see MembersService.renew's doc comment
+  // for why this is separate from the generic Patch edit above.
+  @Post(':id/renew')
+  @RequirePermission(Screen.MEMBERS, 'write')
+  renew(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string, @Body() dto: RenewMemberDto) {
+    return this.membersService.renew(user.organizationId, id, dto);
   }
 
   // Monthly weight/measurement check-ins — feeds the BMI history and
