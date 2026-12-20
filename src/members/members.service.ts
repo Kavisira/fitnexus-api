@@ -118,6 +118,11 @@ export interface MemberFilters {
   // and non-PT members); true/false narrows to just one.
   hasPersonalTrainer?: boolean;
   search?: string;
+  // Forced by the controller to the caller's own employeeId when the
+  // caller is a TRAINER (see MembersController.findAll) — trainers only
+  // ever see members assigned to them, regardless of branch scope.
+  // Never set from a query param directly.
+  assignedTrainerEmployeeId?: string;
   // 1-based page number and page size — see findAll's doc comment.
   page?: number;
   pageSize?: number;
@@ -177,56 +182,6 @@ export class MembersService {
     return this.getInvoiceData(member.organizationId, member.id);
   }
 
-  /** Fire-and-forget invoice WhatsApp — same "fails soft" reasoning as
-   * every other WhatsappService call in this app (see its class-level
-   * doc comment): a delivery failure never blocks member creation,
-   * it's a notification, not the source of truth. Reuses the generic
-   * sendNotification template (no new Meta template approval needed)
-   * rather than a dedicated invoice template. Sent to the member
-   * and/or the org's own OWNER user, per the two notify flags. */
-  /** Builds the invoice text from the member's actual payment ledger
-   * (MemberPayment rows) rather than just the current amountPaid
-   * total — so a settled invoice reads as "paid X on <date>, paid Y
-   * on <date>, total paid in full" instead of only ever showing one
-   * lump sum with no history. Used for both the initial-checkout
-   * invoice (one row) and the balance-settlement invoice (two rows). */
-  private buildInvoiceMessage(
-    memberName: string,
-    currencyCode: string,
-    membershipPrice: number,
-    ptTotal: number,
-    ptDuration: string | null,
-    payments: { amount: number; paidAt: Date; note: string | null }[],
-    pdfUrl?: string,
-  ): string {
-    const fmt = (n: number) => `${currencyCode} ${n.toFixed(2)}`;
-    const totalPayable = membershipPrice + ptTotal;
-    const totalPaid = Math.round(payments.reduce((sum, p) => sum + p.amount, 0) * 100) / 100;
-    const balance = Math.max(0, Math.round((totalPayable - totalPaid) * 100) / 100);
-
-    // WhatsApp template body params are rejected by Meta (error 132018)
-    // if they contain a newline/tab or 4+ consecutive spaces — this
-    // has to be one single-spaced line, so payments are joined with
-    // "; " instead of each getting its own line.
-    const parts = payments.map((p) => {
-      const date = p.paidAt.toLocaleDateString('en-IN', { year: 'numeric', month: 'short', day: 'numeric' });
-      return `${p.note ?? 'Payment'}: ${fmt(p.amount)} on ${date}`;
-    });
-
-    // PT is always its own clause, kept visually distinct from the
-    // membership price — per product decision, never merged into one
-    // undifferentiated number even though it's collected as one
-    // payment (see Member.hasPersonalTrainer's doc comment).
-    const ptClause = ptTotal > 0 ? ` Personal Training (${ptDurationLabel(ptDuration)}): ${fmt(ptTotal)}.` : '';
-
-    const summary =
-      balance > 0
-        ? `Membership ${fmt(membershipPrice)}.${ptClause} Total ${fmt(totalPayable)}, paid ${fmt(totalPaid)}, balance due ${fmt(balance)}.`
-        : `Membership ${fmt(membershipPrice)}.${ptClause} Total ${fmt(totalPayable)} paid in full. Thank you!`;
-
-    const pdfLine = pdfUrl ? ` Download PDF: ${pdfUrl}` : '';
-    return `Invoice for ${memberName} — ${parts.join('; ')}. ${summary}${pdfLine}`;
-  }
 
   /** Fire-and-forget invoice WhatsApp — same "fails soft" reasoning as
    * every other WhatsappService call in this app (see its class-level
@@ -512,75 +467,24 @@ export class MembersService {
       });
     }
 
-    // Invoice WhatsApp — only for an actual paying member. A trial
-    // member hasn't paid anything (price is still computed/snapshotted
-    // for when the trial converts, but no money has changed hands
-    // yet), so there's nothing to invoice or log as a payment until
-    // they come off trial and actually check out. Best-effort, never
-    // blocks the response either way (see sendPaymentInvoiceMessage's
-    // doc comment).
-    this.logger.log(`[INVOICE DEBUG] primary.isTrial=${primary.isTrial} for member ${primary.id}`);
+    // Record the initial payment ledger row for an actual paying
+    // member (a trial member hasn't paid anything — price is still
+    // computed/snapshotted for when the trial converts, but there's
+    // nothing to log until they come off trial and actually check
+    // out). The invoice itself is NEVER auto-sent anymore — per
+    // explicit product decision, the WhatsApp invoice only ever goes
+    // out when an admin manually triggers it afterwards (see
+    // sendInvoiceWhatsapp / POST :id/invoice/send), whether that's
+    // right after creating this member or any time later. Keeping
+    // this best-effort/non-blocking the same way the old combined
+    // block was — a failure here must never fail member creation.
     if (!primary.isTrial) {
-      // Genuinely best-effort, per the comment above — wrapped so a
-      // failure anywhere in here (payment ledger row, the invoice
-      // token/link, or the WhatsApp call itself) can never throw back
-      // out of create() and fail member creation, and can never
-      // silently swallow the whole invoice (including the plain-text
-      // fallback) just because the PDF-link step hit a snag.
       try {
-        this.logger.log(`[INVOICE DEBUG] entered invoice block for member ${primary.id}, amountPaid=${amountPaid}`);
-        // The ledger row this and every future invoice for this member
-        // is built from (see buildInvoiceMessage) — seeded here with
-        // whatever was actually collected at checkout, full or partial.
-        const payment = await this.prisma.memberPayment.create({
+        await this.prisma.memberPayment.create({
           data: { memberId: primary.id, amount: amountPaid, note: 'Initial payment' },
         });
-        this.logger.log(`[INVOICE DEBUG] created MemberPayment row ${payment.id} amount=${payment.amount}`);
-        const branch = await this.prisma.branch.findUnique({ where: { id: dto.branchId }, select: { currency: true } });
-        // Still provision the token/link (cheap, and keeps it ready for
-        // the day a proper URL-button template is approved) but don't
-        // put it in the message body — Meta accepts a raw link inside
-        // a template's free-text body param (200 "accepted") but then
-        // silently never delivers the message, confirmed by testing
-        // with/without the link. See buildInvoiceMessage's pdfUrl
-        // param doc comment.
-        const message = this.buildInvoiceMessage(
-          primary.name,
-          branch?.currency ?? 'INR',
-          price,
-          ptTotal,
-          pt.ptDuration,
-          [{ amount: Number(payment.amount), paidAt: payment.paidAt, note: payment.note }],
-        );
-        this.logger.log(
-          `[INVOICE DEBUG] built message, phone=${primary.phone}, notifyMember=${dto.notifyMemberOnPaymentDue ?? true}: "${message}"`,
-        );
-        // Render the actual PDF in-memory (same renderer the
-        // downloadable invoice endpoint uses) and send its raw bytes
-        // to WhatsApp directly — not a link for Meta to fetch, since
-        // that depends on our API being reachable from Meta's servers
-        // and fails silently otherwise (see WhatsappService.uploadMedia).
-        const pdfBuffer = await (async () => {
-          try {
-            const organization = await this.organizationForPdf(primary.organizationId);
-            return await this.invoicePdfService.render(
-              primary,
-              [payment],
-              organization,
-            );
-          } catch (err) {
-            this.logger.error(`Failed to render invoice PDF for member ${primary.id}: ${(err as Error).message}`);
-            return undefined;
-          }
-        })();
-        if (pdfBuffer) {
-          const filename = `Invoice-${primary.name.replace(/[^a-zA-Z0-9]+/g, '-')}.pdf`;
-          this.sendPaymentInvoiceMessage(primary, pdfBuffer, filename);
-        } else {
-          this.logger.error(`Skipping invoice WhatsApp send for member ${primary.id} — PDF render failed`);
-        }
       } catch (err) {
-        this.logger.error(`Failed to record/send initial-payment invoice for member ${primary.id}: ${(err as Error).message}`);
+        this.logger.error(`Failed to record initial payment for member ${primary.id}: ${(err as Error).message}`);
       }
     }
 
@@ -676,6 +580,7 @@ export class MembersService {
         ? { status: { in: filters.statuses as ('ACTIVE' | 'INACTIVE')[] } }
         : {}),
       ...(filters.hasPersonalTrainer !== undefined ? { hasPersonalTrainer: filters.hasPersonalTrainer } : {}),
+      ...(filters.assignedTrainerEmployeeId ? { assignedTrainerEmployeeId: filters.assignedTrainerEmployeeId } : {}),
       ...(filters.search
         ? {
             OR: [
@@ -701,9 +606,13 @@ export class MembersService {
     return { data, total, page, pageSize };
   }
 
-  async findOne(organizationId: string, id: string) {
+  // assignedTrainerEmployeeId: forced by the controller for a TRAINER
+  // caller (see MembersController.findOne) so a trainer can't bypass the
+  // list-level scoping in findAll by guessing/pasting a member id that
+  // isn't actually assigned to them.
+  async findOne(organizationId: string, id: string, assignedTrainerEmployeeId?: string) {
     const member = await this.prisma.member.findFirst({
-      where: { id, organizationId },
+      where: { id, organizationId, ...(assignedTrainerEmployeeId ? { assignedTrainerEmployeeId } : {}) },
       include: MEMBER_INCLUDE,
     });
     if (!member) {
@@ -889,56 +798,17 @@ export class MembersService {
     }
 
     if (settling) {
-      // Same "never block the actual update" reasoning as the
-      // initial-payment invoice block in create() — wrapped so a
-      // failure anywhere in here can't throw back out of update()
-      // (the balance has already been cleared above by this point
-      // regardless) and can't silently drop the whole notification
-      // just because the PDF-link step failed.
+      // Just the ledger row — the invoice itself is never auto-sent
+      // anymore (see create()'s matching comment); an admin triggers
+      // it manually afterwards via sendInvoiceWhatsapp if they want
+      // the member to actually receive it. Still wrapped/non-blocking
+      // since the balance has already been cleared above regardless.
       try {
-        // Record the settlement itself, then rebuild the invoice from
-        // the FULL ledger (initial payment + this settlement) so the
-        // message reads as a complete history, not just "balance
-        // cleared" with no mention of what was already paid and when.
         await this.prisma.memberPayment.create({
           data: { memberId: id, amount: outstandingBalance, note: 'Balance settled' },
         });
-        const payments = await this.prisma.memberPayment.findMany({ where: { memberId: id }, orderBy: { paidAt: 'asc' } });
-        const branch = await this.prisma.branch.findUnique({ where: { id: updated.branchId }, select: { currency: true } });
-        // Same reasoning as the initial-payment invoice in create() —
-        // provision the token but keep the link out of the message
-        // body, since Meta silently drops delivery of a template
-        // message whose body param contains a raw URL.
-        const message = this.buildInvoiceMessage(
-          updated.name,
-          branch?.currency ?? 'INR',
-          price,
-          ptTotal,
-          pt ? pt.ptDuration : updated.ptDuration,
-          payments.map((p) => ({ amount: Number(p.amount), paidAt: p.paidAt, note: p.note })),
-        );
-        this.logger.log(
-          `[INVOICE DEBUG] built settlement message, phone=${updated.phone}, notifyMember=${updated.notifyMemberOnPaymentDue}: "${message}"`,
-        );
-        // Same reasoning as create()'s invoice block — render the PDF
-        // in-memory and send its bytes directly, no URL/fetch involved.
-        const pdfBuffer = await (async () => {
-          try {
-            const organization = await this.organizationForPdf(updated.organizationId);
-            return await this.invoicePdfService.render(updated, payments, organization);
-          } catch (err) {
-            this.logger.error(`Failed to render settlement invoice PDF for member ${id}: ${(err as Error).message}`);
-            return undefined;
-          }
-        })();
-        if (pdfBuffer) {
-          const filename = `Invoice-${updated.name.replace(/[^a-zA-Z0-9]+/g, '-')}.pdf`;
-          this.sendPaymentInvoiceMessage(updated, pdfBuffer, filename);
-        } else {
-          this.logger.error(`Skipping settlement invoice WhatsApp send for member ${id} — PDF render failed`);
-        }
       } catch (err) {
-        this.logger.error(`Failed to record/send settlement invoice for member ${id}: ${(err as Error).message}`);
+        this.logger.error(`Failed to record settlement payment for member ${id}: ${(err as Error).message}`);
       }
     }
 
@@ -1001,37 +871,39 @@ export class MembersService {
     });
 
     // Same fail-soft, never-block-the-renewal reasoning as the
-    // settling-balance invoice block in update() above.
+    // settling-balance block in update() above. The invoice itself is
+    // NEVER auto-sent on renewal anymore (see create()'s matching
+    // comment) — an admin triggers that manually afterwards if
+    // wanted. Renewal instead gets its OWN, separate notification —
+    // a plain confirmation to the member, and an unconditional
+    // "member renewed" alert to the gym owner, both WhatsApp-only,
+    // reusing the generic sendNotification template (no invoice/PDF
+    // attached to either).
     try {
       await this.prisma.memberPayment.create({
         data: { memberId: id, amount: amountPaid, note: 'Renewal' },
       });
-      const payments = await this.prisma.memberPayment.findMany({ where: { memberId: id }, orderBy: { paidAt: 'asc' } });
-      const branch = await this.prisma.branch.findUnique({ where: { id: updated.branchId }, select: { currency: true } });
-      const message = this.buildInvoiceMessage(
-        updated.name,
-        branch?.currency ?? 'INR',
-        price,
-        ptTotal,
-        updated.ptDuration,
-        payments.map((p) => ({ amount: Number(p.amount), paidAt: p.paidAt, note: p.note })),
-      );
-      const pdfBuffer = await (async () => {
-        try {
-          const organization = await this.organizationForPdf(updated.organizationId);
-          return await this.invoicePdfService.render(updated, payments, organization);
-        } catch (err) {
-          this.logger.error(`Failed to render renewal invoice PDF for member ${id}: ${(err as Error).message}`);
-          return undefined;
-        }
-      })();
-      if (pdfBuffer) {
-        const filename = `Invoice-${updated.name.replace(/[^a-zA-Z0-9]+/g, '-')}.pdf`;
-        this.sendPaymentInvoiceMessage(updated, pdfBuffer, filename);
+      this.logger.log(`[RENEWAL] member ${id} renewed: plan=${planId}, amountPaid=${amountPaid}`);
+
+      if (updated.phone) {
+        void this.whatsapp.sendNotification(
+          organizationId,
+          updated.phone,
+          'Membership renewed',
+          `Hi ${updated.name}, your FitNexus membership has been renewed and is now valid until ${endDate.toLocaleDateString('en-IN', { year: 'numeric', month: 'short', day: 'numeric' })}. Thank you!`,
+        );
       }
-      this.logger.log(`[RENEWAL] member ${id} renewed: plan=${planId}, amountPaid=${amountPaid}, message="${message}"`);
+      const owner = await this.prisma.user.findFirst({ where: { organizationId, role: 'OWNER' }, select: { phone: true } });
+      if (owner?.phone) {
+        void this.whatsapp.sendNotification(
+          organizationId,
+          owner.phone,
+          'Member renewed',
+          `${updated.name} has renewed their membership — needs your attention (e.g. invoice, follow-up).`,
+        );
+      }
     } catch (err) {
-      this.logger.error(`Failed to record/send renewal invoice for member ${id}: ${(err as Error).message}`);
+      this.logger.error(`Failed to record/notify renewal for member ${id}: ${(err as Error).message}`);
     }
 
     return updated;
@@ -1054,6 +926,26 @@ export class MembersService {
     }
     const full = await this.findOne(organizationId, memberId);
     return { member: full, payments };
+  }
+
+  /** Manual-only invoice send — POST :id/invoice/send. The ONLY way
+   * the WhatsApp invoice ever goes out now (see create()/update()/
+   * renew()'s matching comments — none of them auto-send anymore).
+   * Member-only recipient, same as before; never the gym owner.
+   * Reuses getInvoiceData (so it 400s the same way the downloadable
+   * PDF endpoint does if there's no payment recorded yet) and the
+   * same render-PDF-in-memory-then-send approach as the old
+   * auto-send blocks did. */
+  async sendInvoiceWhatsapp(organizationId: string, memberId: string) {
+    const { member, payments } = await this.getInvoiceData(organizationId, memberId);
+    if (!member.phone) {
+      throw new BadRequestException('This member has no phone number to send the invoice to.');
+    }
+    const organization = await this.organizationForPdf(organizationId);
+    const pdfBuffer = await this.invoicePdfService.render(member, payments, organization);
+    const filename = `Invoice-${member.name.replace(/[^a-zA-Z0-9]+/g, '-')}.pdf`;
+    this.sendPaymentInvoiceMessage(member, pdfBuffer, filename);
+    return { sent: true };
   }
 
   /** Organization name/logo for the invoice PDF header — same shape

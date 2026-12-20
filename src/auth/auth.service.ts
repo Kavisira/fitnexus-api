@@ -19,6 +19,8 @@ import { ResetPasswordDto } from './dto/reset-password.dto';
 import { encryptSecret } from '../employees/credentials-crypto.util';
 import { EmailService } from '../email/email.service';
 import { AuthenticatedUser } from './decorators/current-user.decorator';
+import { SelectBranchDto } from './dto/select-branch.dto';
+import { resolveUserRole } from '../employees/employee-login.util';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SALT_ROUNDS = 10;
@@ -193,6 +195,44 @@ export class AuthService {
     // "Remember me" unchecked → session expires in 30 minutes.
     // "Remember me" checked → session expires in 30 days.
     const expiresIn = dto.rememberMe ? '30d' : '30m';
+
+    // Most logins have exactly one Employee record (or none, for the
+    // Owner) — `sharedEmployees` is only non-empty once an admin has
+    // explicitly linked a SECOND branch's employee record to this same
+    // login (see Employee.loginUserId's doc comment / EmployeesService
+    // .create's sameOrgLoginConflict handling). Checked as its own
+    // cheap query that returns [] for every ordinary login, so this
+    // adds negligible overhead to the common case and changes nothing
+    // about it.
+    const sharedEmployees = await this.prisma.employee.findMany({
+      where: { loginUserId: user.id },
+      include: { branch: { select: { location: true } } },
+    });
+    if (sharedEmployees.length > 0) {
+      const primaryEmployee = user.employeeId
+        ? await this.prisma.employee.findUnique({
+            where: { id: user.employeeId },
+            include: { branch: { select: { location: true } } },
+          })
+        : null;
+      const options = [primaryEmployee, ...sharedEmployees].filter(
+        (e): e is NonNullable<typeof e> => e !== null,
+      );
+      // Short-lived, purpose-tagged token — proves the password was
+      // already checked, without yet granting a real session. Expiry
+      // is deliberately tight (this is just the gap between the two
+      // login screens, not a real session).
+      const selectionToken = this.jwt.sign(
+        { sub: user.id, purpose: 'branch-select' },
+        { expiresIn: '5m' },
+      );
+      return {
+        requiresBranchSelection: true,
+        selectionToken,
+        options: options.map((e) => ({ employeeId: e.id, branchName: e.branch.location, role: e.role })),
+      };
+    }
+
     const token = await this.issueToken(user.id, user.email, user.organizationId, user.role, user.branchId, user.employeeId, expiresIn);
     // Subscription summary rides along in the login response itself —
     // per the explicit requirement that expiry be checked fresh "in
@@ -202,6 +242,48 @@ export class AuthService {
     // ensureTrialStarted backfills trialEndsAt for any org that
     // reached TRIALING before that column existed (or was seeded
     // directly) — otherwise the countdown has nothing to count from.
+    const org = await this.billingService.ensureTrialStarted(user.organizationId);
+    return { ...token, subscription: toSubscriptionSummary(org) };
+  }
+
+  /** Step 2 of a multi-branch login (see login()'s `sharedEmployees`
+   * branch above) — verifies the short-lived selection token, confirms
+   * the chosen employee really does belong to that same login (either
+   * as its own primary employee, or one that explicitly linked its
+   * login here), and only THEN issues the real session token, scoped
+   * to that employee's own branchId/role — not the User row's stored
+   * ones, which only ever reflect the FIRST (primary) employee. */
+  async selectBranch(dto: SelectBranchDto) {
+    let payload: { sub: string; purpose: string };
+    try {
+      payload = this.jwt.verify(dto.selectionToken);
+    } catch {
+      throw new UnauthorizedException('This branch selection has expired — please log in again.');
+    }
+    if (payload.purpose !== 'branch-select') {
+      throw new UnauthorizedException('Invalid selection token.');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      include: { organization: true },
+    });
+    if (!user) {
+      throw new UnauthorizedException('Invalid credentials.');
+    }
+
+    const employee = await this.prisma.employee.findFirst({
+      where: {
+        id: dto.employeeId,
+        OR: [{ id: user.employeeId ?? '__none__' }, { loginUserId: user.id }],
+      },
+    });
+    if (!employee) {
+      throw new UnauthorizedException('That branch does not belong to this login.');
+    }
+
+    const userRole = resolveUserRole(employee.role);
+    const token = await this.issueToken(user.id, user.email, user.organizationId, userRole, employee.branchId, employee.id);
     const org = await this.billingService.ensureTrialStarted(user.organizationId);
     return { ...token, subscription: toSubscriptionSummary(org) };
   }

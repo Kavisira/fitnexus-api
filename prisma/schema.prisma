@@ -903,6 +903,22 @@ model Employee {
   // records) — null means this employee has no login yet.
   user User?
 
+  // A SECOND (or further) employee record for the SAME real person,
+  // working at a different branch, can share the first one's login
+  // instead of getting its own User row — set only via the explicit
+  // "same person, link this login" confirmation on create (never
+  // inferred from a phone-number match alone, since two DIFFERENT
+  // people at different branches are also allowed to share a phone
+  // number — see EmployeesService.assertPhoneAvailableInBranch). Kept
+  // deliberately separate from the `user` relation above (which is
+  // this employee's OWN login, via User.employeeId) so a record is
+  // never both "has its own login" and "shares someone else's" at
+  // once — EmployeesService enforces that, not the schema. Any
+  // employee whose `loginUserId` is set here has no row of their own
+  // in `user` above.
+  loginUserId String?
+  loginUser   User?   @relation("EmployeeSharedLogin", fields: [loginUserId], references: [id], onDelete: SetNull)
+
   // Leads assigned to this employee via Lead.assignedToEmployeeId.
   assignedLeads Lead[]
 
@@ -1203,6 +1219,13 @@ model User {
   // since a login is 1:1 with the employee it belongs to.
   employeeId String?   @unique
   employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  // Second, third, ... employee records (different branches) that
+  // chose to SHARE this login instead of getting their own — see
+  // Employee.loginUserId's doc comment. Empty for almost every login;
+  // only non-empty once an admin explicitly links a second branch's
+  // employee record to this same person.
+  sharedEmployees Employee[] @relation("EmployeeSharedLogin")
 
   emailVerifiedAt DateTime?
   phoneVerifiedAt DateTime?

@@ -1,3 +1,23 @@
+import { UserRole } from '@prisma/client';
+
+const NAMED_LOGIN_ROLE: Record<string, UserRole> = {
+  MANAGER: UserRole.BRANCH_MANAGER,
+  TRAINER: UserRole.TRAINER,
+  'FRONT DESK': UserRole.FRONT_DESK,
+};
+
+/** Maps an Employee's free-form job title to the UserRole its login
+ * gets — the three named roles above map directly, anything else
+ * (custom titles, "Other") falls back to the generic STAFF role. Used
+ * both when a login is first created (EmployeesService) and when
+ * picking which employee record a multi-branch login is acting as
+ * (AuthService.selectBranch), so a role always matches the EMPLOYEE
+ * record currently in use, not whatever the login's very first
+ * employee record happened to be. */
+export function resolveUserRole(jobTitle: string): UserRole {
+  return NAMED_LOGIN_ROLE[jobTitle.trim().toUpperCase()] ?? UserRole.STAFF;
+}
+
 /** Username/password generation for the "Create login" checkbox on
  * Employee create — see the schema comment on User.employeeId for the
  * shape this feeds. Kept as pure functions (no DB access) so they're

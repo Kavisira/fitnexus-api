@@ -62,6 +62,17 @@ export class CreateEmployeeDto {
   @IsBoolean()
   createLogin?: boolean;
 
+  // Set after the admin explicitly confirms the "same person, share
+  // this login" dialog (triggered by a sameOrgLoginConflict error from
+  // a first attempt without this field) — the exact existing User id
+  // to link this new employee's record to instead of generating a
+  // brand-new login. Re-validated server-side against this phone
+  // number before use (see EmployeesService.create) — never trusted
+  // blindly. Only meaningful alongside createLogin: true.
+  @IsOptional()
+  @IsString()
+  linkExistingLoginUserId?: string;
+
   // Full replace-set on every save (see EmployeesService.replaceSalaryComponents)
   // — omit entirely to leave the employee with no components, don't
   // try to send a partial diff.

@@ -60,19 +60,21 @@ export class NotificationsCronService {
   /**
    * Once a day — sweeps every member with an unpaid balance
    * (amountPaid < price) whose paymentFollowUpDate is today or
-   * earlier, and WhatsApps a reminder to the member and/or the org's
-   * OWNER, per Member.notifyMemberOnPaymentDue/notifyGymOnPaymentDue.
-   * Deliberately a direct WhatsappService call rather than routing
-   * through NotificationsService.notify()/NotificationType — this is
-   * a per-member balance reminder with its own per-member recipient
-   * toggles, not an org-wide config'd type like the others in this
-   * file, and there's no natural single NotificationType bucket for
-   * it. Reuses the generic sendNotification template, same as the
-   * invoice send in MembersService.create. Deliberately fires once a
-   * day for as long as the balance stays unpaid (no groupKey dedup,
-   * unlike the other crons here) — an overdue balance should keep
-   * nudging daily until it's actually cleared, not go quiet after
-   * one reminder.
+   * earlier, and WhatsApps a reminder to BOTH the member and the org's
+   * OWNER, unconditionally — no per-member recipient toggle anymore
+   * (Member.notifyMemberOnPaymentDue/notifyGymOnPaymentDue still exist
+   * as columns but are no longer read here or surfaced in the member
+   * form; always-both was simpler and matches what every org actually
+   * wanted in practice). Deliberately a direct WhatsappService call
+   * rather than routing through NotificationsService.notify()/
+   * NotificationType — this is a per-member balance reminder, not an
+   * org-wide config'd type like the others in this file, and there's
+   * no natural single NotificationType bucket for it. Reuses the
+   * generic sendNotification template, same as the invoice send in
+   * MembersService.create. Deliberately fires once a day for as long
+   * as the balance stays unpaid (no groupKey dedup, unlike the other
+   * crons here) — an overdue balance should keep nudging daily until
+   * it's actually cleared, not go quiet after one reminder.
    */
   @Cron(CronExpression.EVERY_DAY_AT_9AM)
   async checkPaymentFollowUps(): Promise<void> {
@@ -95,8 +97,6 @@ export class NotificationsCronService {
         price: true,
         ptTotal: true,
         amountPaid: true,
-        notifyMemberOnPaymentDue: true,
-        notifyGymOnPaymentDue: true,
         branch: { select: { currency: true } },
       },
     });
@@ -116,17 +116,15 @@ export class NotificationsCronService {
       const currency = member.branch?.currency ?? 'INR';
       const message = `Reminder: ${member.name} has an outstanding balance of ${currency} ${balance.toFixed(2)} for their FitNexus membership.`;
 
-      if (member.notifyMemberOnPaymentDue && member.phone) {
+      if (member.phone) {
         void this.whatsapp.sendNotification(member.organizationId, member.phone, 'Payment reminder', message);
       }
-      if (member.notifyGymOnPaymentDue) {
-        const owner = await this.prisma.user.findFirst({
-          where: { organizationId: member.organizationId, role: 'OWNER' },
-          select: { phone: true },
-        });
-        if (owner?.phone) {
-          void this.whatsapp.sendNotification(member.organizationId, owner.phone, 'Payment reminder', message);
-        }
+      const owner = await this.prisma.user.findFirst({
+        where: { organizationId: member.organizationId, role: 'OWNER' },
+        select: { phone: true },
+      });
+      if (owner?.phone) {
+        void this.whatsapp.sendNotification(member.organizationId, owner.phone, 'Payment reminder', message);
       }
     }
   }
