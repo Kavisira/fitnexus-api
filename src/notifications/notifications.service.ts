@@ -13,7 +13,7 @@ import { EmailService } from '../email/email.service';
 // ship, until someone deliberately turns them on.
 const DEFAULT_CONFIG: Record<
   NotificationType,
-  { enabled: boolean; severity: NotificationSeverity; emailEnabled?: boolean }
+  { enabled: boolean; severity: NotificationSeverity; emailEnabled?: boolean; whatsappEnabled?: boolean }
 > = {
   LEAD_OVERDUE: { enabled: true, severity: 'URGENT' },
   LEAD_ASSIGNED: { enabled: true, severity: 'INFO' },
@@ -27,12 +27,12 @@ const DEFAULT_CONFIG: Record<
   // defaults ON too (unlike every other type, which stays email-off
   // until the owner opts in) — a locked-out org missing its in-app
   // bell entirely is exactly when email needs to reach them.
-  SUBSCRIPTION_LOCKED: { enabled: true, severity: 'URGENT', emailEnabled: true },
+  SUBSCRIPTION_LOCKED: { enabled: true, severity: 'URGENT', emailEnabled: true, whatsappEnabled: true },
   // Same reasoning as SUBSCRIPTION_LOCKED — a trial running out is
   // exactly the kind of thing an owner shouldn't have to discover by
   // stumbling onto the Configuration screen first, so both enabled
   // and emailEnabled default on.
-  TRIAL_ENDING: { enabled: true, severity: 'WARNING', emailEnabled: true },
+  TRIAL_ENDING: { enabled: true, severity: 'WARNING', emailEnabled: true, whatsappEnabled: true },
 };
 
 export interface NotifyInput {

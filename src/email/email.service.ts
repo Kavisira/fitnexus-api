@@ -119,7 +119,12 @@ export class EmailService implements OnModuleDestroy {
       </div>`;
   }
 
-  async send(to: string, subject: string, html: string): Promise<void> {
+  async send(
+    to: string,
+    subject: string,
+    html: string,
+    attachments?: { filename: string; content: Buffer; contentType?: string }[],
+  ): Promise<void> {
     if (!this.transporter || !this.fromAddress) {
       this.logger.log(`[Email skipped — not configured] would send "${subject}" to ${to}`);
       return;
@@ -131,6 +136,7 @@ export class EmailService implements OnModuleDestroy {
         to,
         subject,
         html,
+        attachments,
       });
       this.logger.log(`Email sent to ${to} ("${subject}"): ${info.messageId}`);
     } catch (err) {
@@ -185,6 +191,10 @@ export class EmailService implements OnModuleDestroy {
     billingCycleLabel: string,
     amountInr: number | null,
     validUntil: Date,
+    // Optional — when BillingService has one ready (see
+    // BillingInvoicePdfService), the email carries a real downloadable
+    // invoice attachment instead of just the summary text below.
+    invoicePdf?: { filename: string; buffer: Buffer },
   ): Promise<void> {
     const amountLine = amountInr != null
       ? `<p>Amount charged: <strong>₹${amountInr.toLocaleString('en-IN')}</strong> (${billingCycleLabel})</p>`
@@ -197,7 +207,8 @@ export class EmailService implements OnModuleDestroy {
        <p>Plan: <strong>${tierLabel}</strong></p>
        ${amountLine}
        <p>Your subscription is valid until <strong>${validUntil.toDateString()}</strong>.</p>
-       <p>You can view the full payment history any time from Billing inside the app.</p>`, 'payment', 'View billing'),
+       <p>Your invoice is attached to this email. You can also view the full payment history any time from Billing inside the app.</p>`, 'payment', 'View billing'),
+      invoicePdf ? [{ filename: invoicePdf.filename, content: invoicePdf.buffer, contentType: 'application/pdf' }] : undefined,
     );
   }
 

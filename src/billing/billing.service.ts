@@ -4,6 +4,8 @@ import { randomUUID, createHmac } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CashfreeService } from './cashfree.service';
 import { EmailService } from '../email/email.service';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
+import { BillingInvoicePdfService } from './billing-invoice-pdf.service';
 import {
   BILLING_CYCLE_PERIOD_DAYS,
   SELF_SERVE_TIER_ORDER,
@@ -42,6 +44,8 @@ export class BillingService {
     private cashfree: CashfreeService,
     private config: ConfigService,
     private email: EmailService,
+    private whatsapp: WhatsappService,
+    private invoicePdf: BillingInvoicePdfService,
   ) {}
 
   /** Looks up the org's name and OWNER email for the three billing
@@ -62,6 +66,30 @@ export class BillingService {
       await send(owner.email, org.name);
     } catch (err) {
       this.logger.error(`Failed to send billing email for org ${organizationId}`, err instanceof Error ? err.stack : undefined);
+    }
+  }
+
+  /** Same fail-soft lookup as notifyOwnerByEmail above, but for the
+   * WhatsApp channel — added so the Owner gets BOTH a WhatsApp message
+   * and an email for a subscription event, not just email. Reuses the
+   * already-Meta-approved general_notification/payment_invoice_pdf
+   * templates (sendNotification/sendInvoicePdf) rather than requesting
+   * a brand-new template — those take a free-text message/a name, so
+   * they work fine for a platform-billing notification even though
+   * they were first built for member-facing ones. */
+  private async notifyOwnerByWhatsapp(
+    organizationId: string,
+    send: (phone: string, orgName: string, ownerName: string) => Promise<void>,
+  ): Promise<void> {
+    try {
+      const [org, owner] = await Promise.all([
+        this.prisma.organization.findUnique({ where: { id: organizationId }, select: { name: true } }),
+        this.prisma.user.findFirst({ where: { organizationId, role: 'OWNER' }, select: { phone: true, name: true } }),
+      ]);
+      if (!owner?.phone || !org?.name) return;
+      await send(owner.phone, org.name, owner.name);
+    } catch (err) {
+      this.logger.error(`Failed to send billing WhatsApp message for org ${organizationId}`, err instanceof Error ? err.stack : undefined);
     }
   }
 
@@ -670,12 +698,42 @@ export class BillingService {
         rawPayload,
       });
 
-      void this.notifyOwnerByEmail(organizationId, (ownerEmail, orgName) =>
-        this.email.sendSubscriptionPaymentSuccess(
-          ownerEmail, orgName, tier ?? 'FitNexus', billingCycleLabel(billingCycle), amountInr, currentPeriodEnd,
-        ),
-      );
+      void this.sendPaymentSuccessNotifications(organizationId, tier ?? 'FitNexus', billingCycle, amountInr, currentPeriodEnd);
     }
+  }
+
+  /** Shared by applyActivation and applyRenewalSuccess — builds the
+   * invoice PDF once and fans it out to both channels (email
+   * attachment + WhatsApp document), rather than duplicating this in
+   * both call sites. Fire-and-forget at the call site, same as every
+   * other notification here; failures are logged inside
+   * notifyOwnerByEmail/notifyOwnerByWhatsapp and never thrown further. */
+  private async sendPaymentSuccessNotifications(
+    organizationId: string,
+    tierLabel: string,
+    billingCycle: BillingCycle,
+    amountInr: number | null,
+    validUntil: Date,
+  ): Promise<void> {
+    const paidAt = new Date();
+    void this.notifyOwnerByEmail(organizationId, async (ownerEmail, orgName) => {
+      let invoicePdf: { filename: string; buffer: Buffer } | undefined;
+      try {
+        const buffer = await this.invoicePdf.render({
+          orgName, tierLabel, billingCycleLabel: billingCycleLabel(billingCycle), amountInr, paidAt, validUntil,
+        });
+        invoicePdf = { filename: `FitNexus-Invoice-${paidAt.toISOString().slice(0, 10)}.pdf`, buffer };
+      } catch (err) {
+        this.logger.error(`Failed to render subscription invoice PDF for org ${organizationId}`, err instanceof Error ? err.stack : undefined);
+      }
+      await this.email.sendSubscriptionPaymentSuccess(ownerEmail, orgName, tierLabel, billingCycleLabel(billingCycle), amountInr, validUntil, invoicePdf);
+    });
+    void this.notifyOwnerByWhatsapp(organizationId, async (ownerPhone, orgName, ownerName) => {
+      const buffer = await this.invoicePdf.render({
+        orgName, tierLabel, billingCycleLabel: billingCycleLabel(billingCycle), amountInr, paidAt, validUntil,
+      });
+      await this.whatsapp.sendInvoicePdf(organizationId, ownerPhone, ownerName, buffer, `FitNexus-Invoice-${paidAt.toISOString().slice(0, 10)}.pdf`);
+    });
   }
 
   /** A later RENEWAL charge succeeding on an already-active
@@ -714,11 +772,8 @@ export class BillingService {
       rawPayload,
     });
 
-    void this.notifyOwnerByEmail(organizationId, (ownerEmail, orgName) =>
-      this.email.sendSubscriptionPaymentSuccess(
-        ownerEmail, orgName, prior?.subscriptionTier ?? 'FitNexus',
-        billingCycleLabel(prior?.billingCycle ?? 'MONTHLY'), amountInr, currentPeriodEnd,
-      ),
+    void this.sendPaymentSuccessNotifications(
+      organizationId, prior?.subscriptionTier ?? 'FitNexus', prior?.billingCycle ?? 'MONTHLY', amountInr, currentPeriodEnd,
     );
   }
 
@@ -747,6 +802,9 @@ export class BillingService {
 
     void this.notifyOwnerByEmail(organizationId, (ownerEmail, orgName) =>
       this.email.sendSubscriptionPaymentFailed(ownerEmail, orgName, description),
+    );
+    void this.notifyOwnerByWhatsapp(organizationId, (ownerPhone, orgName) =>
+      this.whatsapp.sendNotification(organizationId, ownerPhone, 'Payment failed', `We were unable to process a subscription payment for ${orgName}. ${description} Please update your payment method from Billing inside the app to avoid losing access.`),
     );
   }
 

@@ -9,7 +9,7 @@ import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { CreateEmployeeActivityDto } from './dto/create-employee-activity.dto';
 import { SalaryComponentDto } from './dto/salary-component.dto';
-import { buildBaseUsername, passwordFromPhone, withSuffix } from './employee-login.util';
+import { buildBaseUsername, passwordFromPhone, resolveUserRole, withSuffix } from './employee-login.util';
 import { decryptSecret, encryptSecret } from './credentials-crypto.util';
 import { parseCsv, rowsToObjects } from '../common/csv.util';
 import { S3Service } from '../uploads/s3.service';
@@ -33,16 +33,6 @@ const SALT_ROUNDS = 10;
 // row in that matrix (seeded true/true by default, like every other
 // role) so these employees can be granted access on every screen
 // instead of being stuck with whatever a hardcoded default would be.
-const NAMED_LOGIN_ROLE: Record<string, UserRole> = {
-  MANAGER: UserRole.BRANCH_MANAGER,
-  TRAINER: UserRole.TRAINER,
-  'FRONT DESK': UserRole.FRONT_DESK,
-};
-
-function resolveUserRole(jobTitle: string): UserRole {
-  return NAMED_LOGIN_ROLE[jobTitle.trim().toUpperCase()] ?? UserRole.STAFF;
-}
-
 export interface EmployeeListFilters {
   branchId?: string;
   role?: string;
@@ -215,6 +205,50 @@ export class EmployeesService {
     }
   }
 
+  /** Looks up whether this org already has a LOGIN (a `User` row,
+   * reached either the normal way via `User.employeeId`, or shared via
+   * another employee's `loginUserId` — see the schema doc comments)
+   * using the exact phone digits a new employee's login would also
+   * use. Returns enough to show the admin "this number already has a
+   * login for <name> at <branch> — same person?" instead of a flat
+   * error. Scoped to THIS org only — see findLoginConflictAnyOrg below
+   * for the different-org case, which gets a plainer message and no
+   * employee/branch detail (another org's data isn't this admin's to
+   * see). */
+  private async findSameOrgLoginConflict(
+    organizationId: string,
+    phone: string,
+  ): Promise<{ userId: string; employeeName: string; branchName: string } | null> {
+    const candidatePassword = passwordFromPhone(phone);
+    if (!candidatePassword) return null;
+    const existingUser = await this.prisma.user.findFirst({
+      where: { organizationId, phone: candidatePassword },
+      include: { employee: { include: { branch: { select: { location: true } } } } },
+    });
+    if (!existingUser || !existingUser.employee) return null;
+    return {
+      userId: existingUser.id,
+      employeeName: existingUser.employee.name,
+      branchName: existingUser.employee.branch.location,
+    };
+  }
+
+  /** Same phone-digits lookup as findSameOrgLoginConflict, but across
+   * EVERY organization — used only once that one has already come
+   * back empty, to turn what would otherwise be a raw Postgres unique-
+   * constraint error (P2002, surfaced as a generic "already used by
+   * another account") into one clear, deliberately non-specific
+   * message instead. Never reveals which organization, or whether the
+   * other account is an Owner or a staff login — that's someone else's
+   * private business data, and isn't needed to resolve this (the fix
+   * is always "use a different number" either way). */
+  private async phoneHasLoginElsewhere(phone: string): Promise<boolean> {
+    const candidatePassword = passwordFromPhone(phone);
+    if (!candidatePassword) return false;
+    const existingUser = await this.prisma.user.findFirst({ where: { phone: candidatePassword }, select: { id: true } });
+    return !!existingUser;
+  }
+
   async create(organizationId: string, dto: CreateEmployeeDto) {
     await this.assertBranchInOrg(organizationId, dto.branchId);
     await this.assertPhoneAvailableInBranch(organizationId, dto.branchId, dto.phone);
@@ -232,7 +266,41 @@ export class EmployeesService {
       throw new ForbiddenException(`Your current plan allows up to ${limits.maxEmployees} employees. Upgrade to add more.`);
     }
 
-    if (dto.createLogin && !dto.dateOfBirth) {
+    // `linkExistingLoginUserId` is how the frontend says "yes, same
+    // person, share that login" after the admin confirms it in the
+    // dialog triggered by the conflict below — it's never inferred
+    // from the phone number matching alone, since two DIFFERENT
+    // people at different branches are also allowed to share a phone
+    // (see assertPhoneAvailableInBranch's doc comment). When set, we
+    // skip generating a whole new login entirely (no DOB/username
+    // needed) and just link this new employee record to that existing
+    // one. Re-derived here (not trusted as-is) so a caller can't link
+    // to an arbitrary user id — it must be the SAME conflict this
+    // exact phone number would surface right now, in this same org.
+    let linkToUserId: string | undefined;
+    if (dto.createLogin && dto.linkExistingLoginUserId) {
+      const conflict = await this.findSameOrgLoginConflict(organizationId, dto.phone);
+      if (!conflict || conflict.userId !== dto.linkExistingLoginUserId) {
+        throw new ConflictException('That login no longer matches this phone number — please recheck and try again.');
+      }
+      linkToUserId = conflict.userId;
+    } else if (dto.createLogin) {
+      const conflict = await this.findSameOrgLoginConflict(organizationId, dto.phone);
+      if (conflict) {
+        throw new ConflictException({
+          message: `This phone number already has a login — ${conflict.employeeName} at ${conflict.branchName}. Is this the same person getting access to a second branch?`,
+          sameOrgLoginConflict: true,
+          existingUserId: conflict.userId,
+          existingEmployeeName: conflict.employeeName,
+          existingBranchName: conflict.branchName,
+        });
+      }
+      if (await this.phoneHasLoginElsewhere(dto.phone)) {
+        throw new ConflictException('This phone number is already registered in a different organization. Please use a different number for this employee.');
+      }
+    }
+
+    if (dto.createLogin && !linkToUserId && !dto.dateOfBirth) {
       throw new BadRequestException('Date of birth is required to create a login.');
     }
 
@@ -263,6 +331,11 @@ export class EmployeesService {
           joinDate: new Date(dto.joinDate),
           dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : undefined,
           basicPay: dto.basicPay,
+          // Second-branch-same-person case — see linkToUserId above.
+          // Never set alongside createLogin's own User row (mutually
+          // exclusive — createLoginForEmployeeTx below is only called
+          // when this ISN'T set).
+          loginUserId: linkToUserId,
           // New employees start with an empty salary structure (no
           // role/branch template — see the SalaryComponent model comment)
           // unless the caller already sent a list (e.g. CSV import never
@@ -279,6 +352,13 @@ export class EmployeesService {
         },
         include: { branch: { select: BRANCH_SELECT }, salaryComponents: true },
       });
+
+      if (linkToUserId) {
+        // Shared-login case — no new User row, nothing to return as
+        // "login" (there's no new username/password to show the admin,
+        // it's the SAME login as the other branch's employee record).
+        return { employee, login: null };
+      }
 
       if (!dto.createLogin) {
         return { employee, login: null };
@@ -356,8 +436,52 @@ export class EmployeesService {
    * an existing employee" action) — wraps the tx-aware core in its own
    * single-statement transaction so a duplicate-phone failure here
    * can't leave anything half-applied either, even though there's only
-   * one write involved today. */
-  async createLoginForEmployee(organizationId: string, employeeId: string) {
+   * one write involved today.
+   *
+   * Runs the SAME same-org / different-org phone-conflict checks as
+   * create()'s checkbox path before touching anything — this is the
+   * path that was missing them (see the schema/create() doc comments),
+   * which is why those conflicts were surfacing here as a flat
+   * "already used by another account" error instead of the clearer
+   * messages/linking dialog. `linkExistingLoginUserId` is the same
+   * escape hatch as create()'s: set once the admin has confirmed
+   * "same person" on the dialog a sameOrgLoginConflict throw below
+   * triggers, and it skips login generation entirely in favor of just
+   * linking this employee to that existing login. */
+  async createLoginForEmployee(organizationId: string, employeeId: string, linkExistingLoginUserId?: string) {
+    const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, organizationId } });
+    if (!employee) {
+      throw new NotFoundException('Employee not found.');
+    }
+
+    let linkToUserId: string | undefined;
+    if (linkExistingLoginUserId) {
+      const conflict = await this.findSameOrgLoginConflict(organizationId, employee.phone);
+      if (!conflict || conflict.userId !== linkExistingLoginUserId) {
+        throw new ConflictException('That login no longer matches this phone number — please recheck and try again.');
+      }
+      linkToUserId = conflict.userId;
+    } else {
+      const conflict = await this.findSameOrgLoginConflict(organizationId, employee.phone);
+      if (conflict) {
+        throw new ConflictException({
+          message: `This phone number already has a login — ${conflict.employeeName} at ${conflict.branchName}. Is this the same person getting access to a second branch?`,
+          sameOrgLoginConflict: true,
+          existingUserId: conflict.userId,
+          existingEmployeeName: conflict.employeeName,
+          existingBranchName: conflict.branchName,
+        });
+      }
+      if (await this.phoneHasLoginElsewhere(employee.phone)) {
+        throw new ConflictException('This phone number is already registered in a different organization. Please use a different number for this employee.');
+      }
+    }
+
+    if (linkToUserId) {
+      await this.prisma.employee.update({ where: { id: employeeId }, data: { loginUserId: linkToUserId } });
+      return null;
+    }
+
     return this.prisma.$transaction((tx) => this.createLoginForEmployeeTx(tx, organizationId, employeeId));
   }
 

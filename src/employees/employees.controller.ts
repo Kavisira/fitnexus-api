@@ -144,8 +144,12 @@ export class EmployeesController {
   // generation logic as the checkbox, just triggered separately.
   @Post(':id/create-login')
   @RequirePermission(Screen.EMPLOYEES, 'write')
-  createLogin(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
-    return this.employeesService.createLoginForEmployee(user.organizationId, id);
+  createLogin(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body('linkExistingLoginUserId') linkExistingLoginUserId?: string,
+  ) {
+    return this.employeesService.createLoginForEmployee(user.organizationId, id, linkExistingLoginUserId);
   }
 
   // Owner-only (enforced in the service, not just here) — the username

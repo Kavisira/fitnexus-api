@@ -143,10 +143,8 @@ export class InvoicePdfService {
 
     let rowY = tableTop + 22;
     doc.font('Helvetica').fontSize(9);
-    let totalPaid = 0;
     for (const payment of payments) {
       const amount = Number(payment.amount);
-      totalPaid += amount;
       doc.fillColor('#374151');
       doc.text(payment.paidAt.toLocaleDateString('en-IN', { year: 'numeric', month: 'short', day: 'numeric' }), 56, rowY + 4, { width: colWidths.date });
       doc.text(payment.note ?? 'Payment', 56 + colWidths.date, rowY + 4, { width: colWidths.note });
@@ -158,6 +156,17 @@ export class InvoicePdfService {
 
     const ptTotal = member.hasPersonalTrainer ? Number(member.ptTotal ?? 0) : 0;
     const totalPayable = price + ptTotal;
+    // Current-period paid amount — NOT a sum of the `payments` rows
+    // above, which is the member's full lifetime ledger (every past
+    // renewal/settlement included for history). member.amountPaid is
+    // the one field that's reset on every renew()/settle (see those
+    // methods), so it's the only reliable "paid toward THIS period"
+    // figure; summing the ledger instead would double-count prior
+    // periods' payments and wrongly show every renewed member as
+    // "paid in full" regardless of what they actually paid this time.
+    // null means paid in full, same convention used everywhere else
+    // (see Member.amountPaid's doc comment in schema.prisma).
+    const totalPaid = member.amountPaid !== null ? Number(member.amountPaid) : totalPayable;
     const balance = Math.max(0, Math.round((totalPayable - totalPaid) * 100) / 100);
     const summaryRows: [string, number, boolean][] = [
       ['Membership price', price, false],

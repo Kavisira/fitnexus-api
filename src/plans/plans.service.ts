@@ -125,6 +125,25 @@ export class PlansService {
 
   async remove(organizationId: string, id: string) {
     await this.findOne(organizationId, id);
+
+    // Member.planId is onDelete: SetNull at the DB level, so without
+    // this check the delete would silently go through and every
+    // active member on this plan would just lose their plan reference
+    // with no warning — breaks their renewal flow and anything that
+    // displays "which plan is this member on" with no trace of what
+    // they were actually on. Block instead; the admin has to move
+    // them onto a different plan (edit/renew) first. Only counts
+    // ACTIVE members — an INACTIVE member still pointing at this plan
+    // isn't actively relying on it day-to-day, so it doesn't block the
+    // delete (losing that historical reference is a lesser concern
+    // than breaking someone's current membership).
+    const activeMemberCount = await this.prisma.member.count({ where: { planId: id, status: 'ACTIVE' } });
+    if (activeMemberCount > 0) {
+      throw new ConflictException(
+        `${activeMemberCount} active member${activeMemberCount === 1 ? ' is' : 's are'} currently on this plan. Move them to a different plan before deleting it.`,
+      );
+    }
+
     return this.prisma.membershipPlan.delete({ where: { id } });
   }
 }

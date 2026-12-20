@@ -4,6 +4,7 @@ import { RegisterDto } from './dto/register.dto';
 import { VerifyRegisterOtpDto } from './dto/verify-register-otp.dto';
 import { ResendRegisterOtpDto } from './dto/resend-register-otp.dto';
 import { LoginDto } from './dto/login.dto';
+import { SelectBranchDto } from './dto/select-branch.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { VerifyResetOtpDto } from './dto/verify-reset-otp.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
@@ -35,6 +36,14 @@ export class AuthController {
   @Post('login')
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
+  }
+
+  // Only reached for a login shared across more than one branch's
+  // employee record (login() responds with requiresBranchSelection
+  // instead of a token in that case) — see AuthService.selectBranch.
+  @Post('login/select-branch')
+  selectBranch(@Body() dto: SelectBranchDto) {
+    return this.authService.selectBranch(dto);
   }
 
   @Post('forgot-password')
